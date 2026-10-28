@@ -18,9 +18,9 @@ HermiEditor is an adaptive video editing suite for Hermes Agent, covering 16:9 l
 - `inbox/`: Working folder where raw video footage and voiceover tracks are placed (`inbox/<slug>/`).
 - `outbox/`: Requested master `<slug>-final.mp4` plus relevant `.srt`/`.ass` sidecars; extra compression tiers only when requested.
 - `my-sounds/`: Curated 69-sound library (`mini-drama/`, `explainer/`, `us-niche/`), indexed in `catalog.json`.
-- `templates/`: Boilerplate scripts and planning templates (`adaptive-long-form-visual-beat-map.csv`, `adaptive-explainer-project-brief.md`, `generate_captions.py`, `build_audio.py`, `render_pipeline.py`).
+- `templates/`: Boilerplate scripts and planning templates (`adaptive-long-form-visual-beat-map.csv`, `adaptive-explainer-project-brief.md`, `generate_captions.py`, `build_audio.py`, `render_pipeline.py`, and high-speed `fast_render_pipeline.py`).
 - `references/`: Reference playbooks including `adaptive-long-form-explainer-motion-design.md`.
-- `tools/`: Free word-level transcription via Groq or local faster-whisper.
+- `tools/`: Free word-level transcription via Groq or local faster-whisper, GPU probe (`hardware_accel.py`), and frame-accurate stream-copy (`smart_cut.py`).
 - `kit/`: Herk Edit Kit engine (sparse-checked-out for HyperFrames and motion cards).
 
 ### Universal Trigger: "Edit this mini drama series" or alike prompts

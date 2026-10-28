@@ -61,11 +61,14 @@ def render_project(scenes, master_audio, ass_captions, target_dur, outbox_dir, s
     # 3. Composite master video with dynamic captions & audio
     master_final = os.path.join(outbox_dir, f"{slug}-final.mp4")
     master_v1 = os.path.join(outbox_dir, f"{slug}-v1.mp4")
+    ass_escaped = os.path.abspath(ass_captions).replace("\\", "/")
+    if len(ass_escaped) >= 2 and ass_escaped[1] == ":":
+        ass_escaped = ass_escaped[0] + "\\:" + ass_escaped[2:]
     run_cmd([
         "ffmpeg", "-y",
         "-i", base_video,
         "-i", master_audio,
-        "-vf", f"ass={ass_captions}",
+        "-vf", f"ass='{ass_escaped}'",
         "-c:v", "libx264", "-preset", "medium", "-crf", "17",
         "-c:a", "aac", "-b:a", "192k",
         "-pix_fmt", "yuv420p",
@@ -73,7 +76,8 @@ def render_project(scenes, master_audio, ass_captions, target_dur, outbox_dir, s
         "-t", str(target_dur),
         master_final
     ], "Compositing master final")
-    subprocess.run(["cp", master_final, master_v1], check=True)
+    import shutil
+    shutil.copyfile(master_final, master_v1)
 
     # 4. Multi-tier exports: under 20MB for inline mobile streaming
     under20mb = os.path.join(outbox_dir, f"{slug}-under20mb.mp4")
