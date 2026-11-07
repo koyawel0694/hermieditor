@@ -20,7 +20,7 @@ HermiEditor is an adaptive video editing suite for Hermes Agent, covering 16:9 l
 - `my-sounds/`: Curated 69-sound library (`mini-drama/`, `explainer/`, `us-niche/`), indexed in `catalog.json`.
 - `templates/`: Boilerplate scripts and planning templates (`adaptive-long-form-visual-beat-map.csv`, `adaptive-explainer-project-brief.md`, `generate_captions.py`, `build_audio.py`, `render_pipeline.py`).
 - `references/`: Reference playbooks including `adaptive-long-form-explainer-motion-design.md`.
-- `tools/`: Free word-level transcription via Groq or local faster-whisper.
+- `tools/`: Free word-level transcription via Groq or local faster-whisper; `tools/smooth_ken_burns.py` subpixel anti-jitter Ken Burns and camera moves engine (eliminates FFmpeg `zoompan` stair-stepping).
 - `kit/`: Herk Edit Kit engine (sparse-checked-out for HyperFrames and motion cards).
 
 ## How Hermes Operates HermiEditor
@@ -42,5 +42,6 @@ When the user asks you to edit a video:
     - Use sound effects for meaningful visual/action/transition cues only. Voiceover alone does not require SFX; ambience or silence can be best.
 6. **Composite & Export Deliverables**:
     - Match requested/project ratio: standard 16:9 long-form is typically 1920x1080; 9:16 vertical is typically 1080x1920; preserve source/project FPS where practical.
+    - **Butter-Smooth Motion Standard**: For any still images, diorama push-ins, or Ken Burns moves, strictly forbid FFmpeg's native `zoompan` filter. Render using `tools/smooth_ken_burns.py` with floating-point subpixel coordinates and cubic S-curve easing (`3p^2 - 2p^3`) to ensure fluid, jitter-free motion.
     - Deliver one requested master plus relevant subtitle sidecars by default. Avoid extra compression tiers or alternate ratios unless requested.
     - Inspect the actual final render for dimensions, duration, A/V sync, audio mapping, captions, motion graphics, artifacts and end frame.

@@ -74,10 +74,12 @@ if (!existsSync(join(kit, 'node_modules', 'hyperframes')) && !run('npm', ['ci', 
 }
 run('npm', ['run', 'setup', '--silent'], kit);
 
-step('Checking Python dependencies (faster-whisper, numpy, scipy)');
+step('Checking Python dependencies (faster-whisper, numpy, scipy, pillow)');
 const hasScipy = run('python3', ['-c', 'import numpy, scipy; print("OK")'], root, true);
+const hasPillow = run('python3', ['-c', 'import PIL; print("OK")'], root, true);
 const hasWhisper = run('python3', ['-c', 'import faster_whisper; print("OK")'], root, true);
 console.log(`NumPy & SciPy: ${hasScipy ? 'Installed' : 'Missing (pip install numpy scipy)'}`);
+console.log(`Pillow: ${hasPillow ? 'Installed' : 'Missing (pip install pillow)'}`);
 console.log(`Local faster-whisper: ${hasWhisper ? 'Installed' : 'Optional (pip install faster-whisper or use Groq API)'}`);
 
 step('Checking Hermes Skill registration');

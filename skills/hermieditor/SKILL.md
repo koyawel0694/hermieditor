@@ -50,6 +50,7 @@ Profile precedence: direct user instructions → selected creative direction and
   - `templates/adaptive-long-form-visual-beat-map.csv`: Script-to-visual beat map planning sheet.
   - `templates/adaptive-explainer-project-brief.md`: Explainer brief and quality gate checklist.
 - `tools/transcribe.mjs`: Word-level transcription tool (Groq Whisper API or local `faster-whisper`).
+- `tools/smooth_ken_burns.py`: Subpixel floating-point anti-jitter Ken Burns and camera animation engine (bicubic interpolation, cubic S-curve easing, eliminates FFmpeg `zoompan` judder).
 
 - **Visuals & Overlays Discipline**: Follow the user's adaptive profile and selected creative direction. For informational/explainer content, proactively use purposeful diagrams, animated callouts, relevant pop-ups, kinetic key phrases, accurate charts, comparisons, timelines, annotated real screenshots, and B-roll where they clarify meaning. Keep visual hierarchy readable and let clean footage breathe whenever graphics would distract. Do not add decorative HUDs, fake data, or effects simply to fill the frame.
 
@@ -70,6 +71,7 @@ Profile precedence: direct user instructions → selected creative direction and
 
 ### Mode A: Educational / Explainer Shorts
 - **Pacing**: Fast-paced, eliminate breath pauses > 0.35s, jump cuts, subtle punch-in scale zooms (5-8% scale) on narrative topic shifts.
+- **Butter-Smooth Motion & Ken Burns**: Strictly NO native FFmpeg `zoompan` for slow camera moves or still zooms. Always render still image animations with `/home/john/Documents/hermieditor/tools/smooth_ken_burns.py` using floating-point subpixel coordinates and cubic easing (`3p^2 - 2p^3`) to eliminate 8–10fps stair-stepping judder.
 - **Subtitles**: Dynamic word-by-word active tracking captions in bold sans-serif (`Liberation Sans`), bold white with dark drop shadow/stroke, vibrant gold (`#FFD700` / `&H0000D7FF`) or electric cyan active highlight, positioned in upper-middle third safe zone (`MarginV=480`) or lower safe zone (`MarginV=300`).
 - **Clean Visual Canvas Rule (STRICTLY NO FLOATING CARDS / POP-UP OVERLAYS)**:
   - In explainer videos (stop-motion, papercraft, claymation, 3D animations, dioramas, and documentary sequences), **DO NOT add motion graphics cards, floating stat boxes, or pop-up windows**. The visuals/art are the hero and the primary hook; overlays block the central action and ruin the viewer's focus on the craft.
@@ -157,6 +159,7 @@ Profile precedence: direct user instructions → selected creative direction and
 - **Clean Visual Canvas Rule on Animation/Diorama Explainers**: For crafted animation, stop-motion, papercraft, claymation, and 3D diorama explainer sequences, **DO NOT add floating cards, pop-up windows, or UI graphic boxes over the footage**. Keep the frame clean with pure visuals, motivated transitions, video effects, layered SFX, and subtitles only. Reserve floating motion cards strictly for talking-head, vlog, or product review formats.
 - **Graphic rhythm**: Look for a meaningful visual refresh around every 5-10 seconds in dense narration, but do not cut to a timer. Use chapter-level hero graphics and smaller contextual labels/callouts. Reveal diagrams in narration order, hold readable results, and avoid competing simultaneous animations. At least half of major explanatory beats should be planned as designed/sourced explanatory visuals when the subject supports them; treat this as an editorial planning target, not a rigid screen-time quota.
 - **Motion and transitions**: Use consistent typography/grid/colors/easing; progressive line/node reveals, masked text, restrained spring settles, and selected motion transitions. Default to clean/match/J/L cuts. Avoid a repetitive transition every clip, constant zooms, gratuitous glitching, and decorative HUDs.
+- **Butter-Smooth Ken Burns Standard**: For all diorama shots, archival photographs, maps, and still visual assets, strictly forbid FFmpeg's native `zoompan` filter. Use `/home/john/Documents/hermieditor/tools/smooth_ken_burns.py` (or manifest batch mode) with subpixel floating-point extent interpolation and cubic/quintic S-curve easing (`3p^2 - 2p^3`).
 - **Data integrity**: Use only supplied or verified figures, claims, quotations, source details, dates, and UI content. Use truthful chart labels/units/scales; never invent missing values. Prefer SVG/HTML/GSAP or other exact-text-capable tools for readable data and labels.
 - **Sound**: Layer voice, appropriate ambience/Foley, music ducking, and selective SFX. SFX must land with a real visual/action beat; do not add one to every sentence or card. Use only sound files that exist in the local catalog.
 - **Delivery/QC**: Verify dimensions, frame rate, duration, stream mapping, A/V sync, caption accuracy, text legibility, graphic timing, actual render, dialogue balance, and end frame. Output a 16:9 master unless otherwise requested; do not force Shorts captions or vertical safe zones into landscape.
@@ -176,6 +179,10 @@ Profile precedence: direct user instructions → selected creative direction and
 
 ## Critical Production & Delivery Rules
 
+- **Butter-Smooth Subpixel Ken Burns Engine (Anti-Stair-Stepping & Zero `zoompan` Jitter)**:
+  - FFmpeg's native `zoompan` filter truncates viewport coordinates `x` and `y` to integers (`int(x)`, `int(y)`). On slow camera moves (<0.5 px/frame), the image freezes for 3–4 frames before jumping 1 pixel, resulting in an effective 8–10fps judder that causes motion sickness.
+  - Mandate `/home/john/Documents/hermieditor/tools/smooth_ken_burns.py` for all still image moves (push-ins, reveals, tilts, pans, shakes). It computes subpixel floating-point viewports and renders via Pillow bicubic extent transform directly into modern FFmpeg.
+  - Usage: `python3 /home/john/Documents/hermieditor/tools/smooth_ken_burns.py <input.jpg> <output.mp4> --frames <N> --fps 24 --motion zoom_in --scale 1.16` or `--manifest shots.json`.
 - **FFmpeg Image Overlay Looping**: When overlaying static PNG motion cards onto a video stream with `enable='between(t,start,end)'`, **ALWAYS loop the image input**:
   `-loop 1 -t <duration> -i card.png`
   Without `-loop 1`, FFmpeg treats the image as a 1-frame stream at $t=0$. When the overlay filter evaluates at $t > 0$, the input stream has already ended and the card silently fails to render.

@@ -9,8 +9,10 @@
 
 - **Native Hermes Skill**: Built to be driven autonomously by [Hermes Agent](https://hermes-agent.nousresearch.com/docs). Simply drop your assets into `inbox/` and prompt Hermes: *"edit this affiliate video in inbox/my-project"*.
 - **Dynamic Word-by-Word Active Captions**: Automatically generates high-retention `.ass` and `.srt` subtitles with vibrant gold highlights, subtle scale pop, and safe-zone positioning that never overlaps TikTok/Reels UI buttons or shopping carts.
+- **Butter-Smooth Subpixel Ken Burns Engine**: Eliminates native FFmpeg `zoompan` integer-pixel judder on still images, archival assets, and diorama moves. Computes floating-point subpixel viewports with cubic/quintic S-curve easing (`tools/smooth_ken_burns.py`) and supports multi-shot batch rendering via JSON manifests.
 - **Mastered Voiceover & Sensitive Sidechain Ducking**: Spoken dialogue is always front-and-center (80Hz highpass, +2.5dB vocal presence boost at 2.8kHz, normalized to -14 LUFS). Background music instantly ducks 6–10 dB whenever a character speaks.
 - **Curated 69-Sound SFX Library**: Includes pre-indexed sound effects for explainers, dramatic mini-series, and comedic accents (`my-sounds/`), indexed in `catalog.json`.
+- **Clean Visual Canvas Discipline**: Enforces clean, distraction-free framing on crafted animations, dioramas, and documentaries by strictly omitting clunky floating cards or pop-up overlays over the central artwork.
 - **Artifact Cleansing**: Automatically detects and trims AI video generator glitches (such as the Google Flow / Omni 1.1 Flash 0.3s character reference image flash).
 - **Multi-Tier Deliverables**:
   - `*-final.mp4`: Master 1080x1920 @ 30fps high fidelity.
@@ -26,7 +28,7 @@
 
 - **FFmpeg & FFprobe**: `sudo apt install ffmpeg` / `brew install ffmpeg` / `winget install Gyan.FFmpeg`
 - **Node.js 18+**: `https://nodejs.org`
-- **Python 3.10+**: `pip install numpy scipy faster-whisper`
+- **Python 3.10+**: `pip install numpy scipy faster-whisper pillow`
 - **Git**
 
 ### 2. Clone & Run Setup
@@ -82,6 +84,28 @@ Hermes will automatically:
 
 ---
 
+## 🎥 Butter-Smooth Subpixel Ken Burns Engine
+
+HermiEditor includes a dedicated subpixel animation engine (`tools/smooth_ken_burns.py`) that completely eliminates the stair-stepping jitter and 8–10fps judder inherent to FFmpeg's native `zoompan` integer-coordinate truncation.
+
+### Features
+- **IEEE 754 Floating-Point Subpixel Extents**: Viewport coordinates are computed as subpixels and transformed with Pillow bicubic interpolation.
+- **Cubic & Quintic S-Curve Easing**: Never freezes or snaps linearly (`ease_in_out_cubic = 3p^2 - 2p^3`).
+- **10+ Pre-Configured Motion Recipes**: `zoom_in`, `zoom_out`, `zoom_in_hold`, `snap_zoom`, `shake_zoom`, `pan_right`, `pan_left`, `tilt_up`, `tilt_down`, `tilt_up_down`, `pan_zoom`, and `drift`.
+- **Manifest Batch Rendering**: Render entire sequences of still images via a single JSON configuration.
+
+### CLI Usage
+
+```bash
+# Single shot
+python3 tools/smooth_ken_burns.py input.jpg output.mp4 --frames 120 --fps 24 --motion zoom_in --scale 1.16
+
+# Multi-shot JSON manifest
+python3 tools/smooth_ken_burns.py --manifest shots.json
+```
+
+---
+
 ## 📁 Repository Structure
 
 ```text
@@ -95,9 +119,10 @@ hermieditor/
 │   ├── explainer/
 │   ├── mini-drama/
 │   └── us-niche/
-├── tools/                    # Transcription tools (Groq + faster-whisper)
-│   ├── transcribe.mjs
-│   └── transcribe_local.py
+├── tools/                    # Video & transcription tools
+│   ├── smooth_ken_burns.py   # Subpixel anti-jitter Ken Burns engine
+│   ├── transcribe.mjs        # Cloud Groq Whisper transcription
+│   └── transcribe_local.py   # Local faster-whisper transcription
 ├── templates/                # Production pipeline templates
 │   ├── generate_captions.py
 │   ├── build_audio.py
