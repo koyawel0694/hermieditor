@@ -263,8 +263,16 @@ export function parseMasterVideoScript(scriptContent: string, manifest?: any): P
 
     // Merge from manifest if available
     if (manifest && Array.isArray(manifest.shots)) {
-      const mShot = manifest.shots.find((s: any) => s.shot === shotNum || s.shotNumber === shotNum || s.shot_number === shotNum);
+      const contractId = `SHOT_${String(shotNum).padStart(2, '0')}`;
+      const mShot = manifest.shots.find((s: any) =>
+        s.shot === shotNum || s.shotNumber === shotNum || s.shot_number === shotNum || s.id === contractId
+      );
       if (mShot) {
+        // CONTRACT v1: shots[].card = { type: 'title' | 'stat', text }
+        if (mShot.card && typeof mShot.card.text === 'string') {
+          if (mShot.card.type === 'stat' && !statCard) statCard = mShot.card.text;
+          if (mShot.card.type === 'title' && !tosOverlay) tosOverlay = mShot.card.text;
+        }
         if (!tactileFoley && (mShot.tactileFoley || mShot.tactile_foley)) tactileFoley = mShot.tactileFoley || mShot.tactile_foley;
         if (!sfxCue && (mShot.sfxCue || mShot.sfx_cue)) sfxCue = mShot.sfxCue || mShot.sfx_cue;
         if (!tosOverlay && (mShot.tosOverlay || mShot.tos_overlay || mShot.text_on_screen)) tosOverlay = mShot.tosOverlay || mShot.tos_overlay || mShot.text_on_screen;
