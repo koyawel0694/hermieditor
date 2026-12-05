@@ -54,6 +54,12 @@ HermiEditor includes local transcription via `faster-whisper`. For ultra-fast cl
    ```env
    GROQ_API_KEY=gsk_your_groq_api_key
    ```
+3. Transcribe a clip (Groq `whisper-large-v3`, word timestamps, Tagalog/Taglish by default):
+   ```bash
+   node tools/transcribe.mjs inbox/my-project/clip.mp4              # language tl
+   node tools/transcribe.mjs inbox/my-project/clip.mp4 --language en
+   ```
+   The key is read from the environment only and is never printed.
 
 ---
 
