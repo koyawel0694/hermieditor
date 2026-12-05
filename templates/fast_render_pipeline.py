@@ -108,9 +108,22 @@ def render_project_fast(
     Renders scenes in parallel, concats losslessly, and executes single-pass composition.
     """
     t_start = time.time()
-    work_dir = os.path.join(outbox_dir, f".{slug}_fast_tmp")
+    
+    # Resolve structured output folders under outbox/<slug>/
+    norm_outbox = os.path.normpath(outbox_dir)
+    outbox_parts = norm_outbox.split(os.sep)
+    if slug not in outbox_parts and os.path.basename(norm_outbox) != slug:
+        project_outbox = os.path.join(outbox_dir, slug)
+    else:
+        project_outbox = outbox_dir
+
+    final_dir = os.path.join(project_outbox, "final")
+    variants_dir = os.path.join(project_outbox, "variants")
+    work_dir = os.path.join(project_outbox, ".tmp")
+
+    os.makedirs(final_dir, exist_ok=True)
+    os.makedirs(variants_dir, exist_ok=True)
     os.makedirs(work_dir, exist_ok=True)
-    os.makedirs(outbox_dir, exist_ok=True)
 
     # 1. Detect hardware acceleration
     hw_info = detect_best_encoder()
@@ -153,9 +166,9 @@ def render_project_fast(
     # 4. Single-Pass Composition with Split Multi-Tier Output
     filter_script = build_single_pass_filter_script(ass_captions, enable_split=True)
 
-    master_final = os.path.join(outbox_dir, f"{slug}-final.mp4")
-    under20mb = os.path.join(outbox_dir, f"{slug}-under20mb.mp4")
-    hq48mb = os.path.join(outbox_dir, f"{slug}-hq-48mb.mp4")
+    master_final = os.path.join(final_dir, f"{slug}-final.mp4")
+    under20mb = os.path.join(variants_dir, f"{slug}-under20mb.mp4")
+    hq48mb = os.path.join(variants_dir, f"{slug}-hq-48mb.mp4")
 
     # Assemble single-pass command
     cmd = [

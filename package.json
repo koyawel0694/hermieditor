@@ -4,7 +4,10 @@
   "description": "Autonomous AI video editor for Hermes Agent: short-form explainers, vertical mini-dramas, and affiliate commercials with dynamic captions, sound design, and local FFmpeg rendering.",
   "type": "module",
   "scripts": {
-    "setup": "node setup.mjs"
+    "setup": "node setup.mjs",
+    "ts:edit": "tsx ts-engine/cli.ts",
+    "ts:build": "tsc --noEmit",
+    "ts:test": "tsx tests/run_tests.ts"
   },
   "keywords": [
     "hermes-agent",
@@ -16,5 +19,10 @@
     "shorts"
   ],
   "author": "koyawel0694",
-  "license": "MIT"
+  "license": "MIT",
+  "devDependencies": {
+    "@types/node": "^26.6.6",
+    "tsx": "^4.23.15",
+    "typescript": "^7.0.2"
+  }
 }

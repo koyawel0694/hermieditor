@@ -1,7 +1,6 @@
 # HermiEditor: Hermes Agent Operational Instructions
 
-
-## PopUpLedger Adaptive Editing Profile v3.0 — Creative Direction Gate
+# PopUpLedger Adaptive Editing Profile v3.0 — Creative Direction Gate
 
 At the start of a new project, if the user has not already given a clear visual direction, ask exactly once using `templates/motion-graphics-direction-menu.md`: A) Auto-director, B) user selects from styles, C) custom user direction, D) propose treatment and wait for approval. Remember the choice in the project brief. Don't repeatedly request approval for routine choices when Auto-director is selected.
 
@@ -13,6 +12,7 @@ HermiEditor is an adaptive video editing suite for Hermes Agent, covering 16:9 l
 ## Workspace Layout
 
 - `skills/hermieditor/SKILL.md`: The Hermes skill definition. Auto-linked to `~/.hermes/skills/media/hermieditor/` by `setup.mjs`.
+- `ts-engine/`: High-Speed TypeScript Engine (`cli.ts`, `core/pipeline.ts`, `core/hardware.ts`, `audio/mixer.ts`, `subtitles/captions.ts`).
 - `my-style.md`: Lasting style preferences and format presets.
 - `my-rules.md`: Cumulative rules and persistent instructions.
 - `inbox/`: Working folder where raw video footage and voiceover tracks are placed (`inbox/<slug>/`).
@@ -20,7 +20,7 @@ HermiEditor is an adaptive video editing suite for Hermes Agent, covering 16:9 l
 - `my-sounds/`: Curated 69-sound library (`mini-drama/`, `explainer/`, `us-niche/`), indexed in `catalog.json`.
 - `templates/`: Boilerplate scripts and planning templates (`adaptive-long-form-visual-beat-map.csv`, `adaptive-explainer-project-brief.md`, `generate_captions.py`, `build_audio.py`, `render_pipeline.py`, and high-speed `fast_render_pipeline.py`).
 - `references/`: Reference playbooks including `adaptive-long-form-explainer-motion-design.md`.
-- `tools/`: Free word-level transcription via Groq or local faster-whisper, GPU probe (`hardware_accel.py`), and frame-accurate stream-copy (`smart_cut.py`).
+- `tools/`: Free word-level transcription via Groq or local faster-whisper, GPU probe (`hardware_accel.py`), smart-cut (`smart_cut.py`), and auto-director (`auto_director.py`).
 - `kit/`: Herk Edit Kit engine (sparse-checked-out for HyperFrames and motion cards).
 
 ### Universal Trigger: "Edit this mini drama series" or alike prompts
@@ -50,7 +50,7 @@ When John says **"Edit this mini drama series"** (or provides an episodic drama 
 
 When the user asks you to edit a video:
 1. **Identify the project folder** in `inbox/<slug>`.
-2. **Transcribe voiceover**: Run `node tools/transcribe.mjs <audio_path>`.
+2. **Transcribe voiceover**: Run `node tools/transcribe.mjs <audio_path>` or parse existing script.
 3. **Inspect clips and timeline**:
    - Check duration of audio and clips with `ffprobe`.
    - Check first 1.5s for AI video reference image flash artifacts (`ffmpeg -ss 0.0 -t 1.5 -i clip.mp4 -filter_complex "select='gt(scene,0.25)',metadata=print" -f null -`).
@@ -59,10 +59,13 @@ When the user asks you to edit a video:
     - Match visuals to meaning: designed diagrams for mechanisms, factual charts for verified numbers, genuine screenshots for real interfaces, sourced footage for factual context, and selective AI footage for illustrative/cinematic purpose.
     - Captions depend on format: long-form subtitles/sidecars rather than forced karaoke; dynamic phrase emphasis for Shorts/Reels where useful; accurate dialogue subtitles for mini-drama. Verify names, numbers and language.
     - Use format-specific safe zones and follow the requested aspect ratio.
-5. **Master Audio**:
-    - Prioritize dialogue clarity; apply cleanup/EQ/compression only where appropriate and listen to the actual result.
-    - Balance music with listening, metering and automation/sidechain as appropriate; avoid one fixed BGM level for every file.
-    - Use sound effects for meaningful visual/action/transition cues only. Voiceover alone does not require SFX; ambience or silence can be best.
+5. **Master Audio & Video Assembly**:
+    - Launch the **High-Speed Hybrid Engine** (`npx tsx ts-engine/cli.ts --project inbox/<slug> [flags]` or `python tools/swarm_editor.py --project inbox/<slug> [flags]`):
+      * Automatically masters dialogue (-14 LUFS, 80Hz highpass, +2.5dB at 2.8kHz).
+      * Automatically levels and ducks BGM to -18 dBFS with 1.2kHz notch.
+      * Automatically burns subtitles (static 46pt MarginV=280 for drama, dynamic gold/cyan karaoke for shorts).
+      * Automatically formats safe zones & cinematic filmic S-curve grade.
+      * Single-pass GPU composite (Intel QSV / NVENC) rendering Master, Preview, and HQ exports in under 60 seconds.
 6. **Composite & Export Deliverables**:
     - Match requested/project ratio: standard 16:9 long-form is typically 1920x1080; 9:16 vertical is typically 1080x1920; preserve source/project FPS where practical.
     - Deliver one requested master plus relevant subtitle sidecars by default. Avoid extra compression tiers or alternate ratios unless requested.

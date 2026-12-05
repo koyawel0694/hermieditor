@@ -72,3 +72,9 @@ For episodic mini-dramas triggered by "Edit this mini drama series" or alike pro
 4. **Strictly NO SFX**: Zero synthetic whooshes, braams, or gongs. Dialogue and authentic clip foley lead the mix (-14 to -15 LUFS).
 5. **Motivated Transitions**: Hard cuts across continuous dialogue/action; 0.4s–0.5s dips to black for scene/act shifts; 1.5s freeze-frame hold on cliffhangers.
 6. **Lower-Third Safe Zone**: MarginV=280 for clean 1-line-at-a-time subtitles.
+
+
+## Rule 17 — Spec-First Planning & Multi-Parallel Sub-Agent Orchestration
+1. **Mandatory SPEC.md in Planning**: Before executing any feature, pipeline expansion, or implementation, always create a `SPEC.md` (or `specs/<feature>-spec.md`) using `templates/spec-template.md`. The spec must define the objective, granular task list, parallel tracks, and acceptance criteria.
+2. **Multi-Parallel Sub-Agent Execution**: The main agent acts as the Lead Orchestrator. When implementation starts, the Orchestrator divides the spec into independent tracks and launches as many parallel sub-agents as necessary to execute tasks concurrently.
+3. **Zero-Omission Mandate**: Every task in the `SPEC.md` must be thoroughly executed, validated, and accounted for by the Orchestrator before reporting completion.
