@@ -46,7 +46,7 @@ The setup script will:
 
 ### 3. (Optional) Fast Transcription API
 
-A transcript placed in `inbox/<slug>/` as `transcript.json` (or `<slug>.json`) is used for caption timing ahead of the script's estimated timing.
+A transcript placed in `inbox/<slug>/` as `transcript.json` (or `<slug>.json`) wins ahead of everything else. When none is present, the render engine automatically runs `tools/transcribe_local.py` (local `faster-whisper`, word timestamps) using the script/manifest language (`tl`, `en`, or auto-detect) and caches the result in `inbox/<slug>/.cache/transcript.json`.
 
 HermiEditor includes local transcription via `faster-whisper`. For ultra-fast cloud transcription:
 1. Copy `.env.example` to `.env`:
@@ -79,10 +79,16 @@ npx tsx ts-engine/cli.ts --project inbox/<slug> [flags]
 | `--motion-cards` | Burn title and stat cards into the video. Card text comes from `tosOverlay` / `statCard` in `auto_director_plan.json` or `shots[].card` in `ASSET_MANIFEST.json`; with none, an opening title card is added. |
 | `--tiers` | Also encode the `under20mb` and `hq-48mb` variants from the master. Off by default. |
 | `--dry-run` | Read-only: plans scenes, probes the encoder and prints what it would write. Writes nothing. |
+| `--no-trim` | Keep full clip durations instead of trimming speaking clips (`-0.25s` to `+0.35s` around speech), holding silent reaction clips (`0.8-1.5s`), and applying `0.2s` J/L audio cuts. |
+| `--allow-slow` | Bypass the pacing gate when speech share is under 60%. |
 | `--outbox <dir>` | Outbox root (default `outbox/`). Use a temp folder for test renders. |
 | `--slug <name>` | Contract slug, `^[a-z0-9_]{3,64}$`. A folder name that is not a valid slug is normalized with a warning. |
 
 How a render runs:
+- Speaking clips are trimmed from `0.25 s` before the first word to `0.35 s` after the last word, and non-speaking reaction clips hold `0.8-1.5 s` (default `1.2 s` from the middle), with `0.2 s` J/L audio crossfades between cuts. Pass `--no-trim` to keep the old full-clip timing.
+- Each clip is sampled with ffmpeg `cropdetect` (`reset=1`); if black bars appear on any sample, the largest bar area is cropped before scaling to fill the frame.
+- Pacing metrics (speech share, longest silence gap, average shot length, shot count) are written to `render_log.json`. Renders with speech share below `60%` fail unless `--allow-slow` is passed (music-only projects skip the gate with a note).
+- Background music checks inbox BGM first, then `config/niche_music.json` (`us_thriller`, `ph_kababalaghan`, `ph_teleserye`) against `my-sounds/`, then the archetype stock fallback.
 - The video is encoded once (one ffmpeg process, hardware encoder when it works) while the audio mix runs at the same time. A stream-copy mux joins them.
 - The encoder probe tries `h264_qsv` with an 8 s timeout and one retry; the chosen encoder is printed and written to `render_log.json`.
 - Every ffmpeg call is checked and has a timeout. A failure stops the render with the ffmpeg error.

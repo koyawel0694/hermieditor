@@ -25,6 +25,7 @@ export interface Scene {
   src: string;
   ss?: number;
   dur: number;
+  trimmed?: boolean;
   zoom?: string;
   vf?: string;
   isMacro?: boolean;
@@ -250,15 +251,22 @@ export function resolveSceneTimingAndFilter(
 ): { ss: number; dur: number; vf: string } {
   const hasSpeech = Boolean(sc.hasSpeech || (sc.dialogue != null && sc.dialogue !== ''));
   const archetype = sc.archetype || defaultArchetype;
-  const isMacro = hasSpeech
-    ? false
-    : archetype === 'faceless-explainer' || archetype === 'affiliate'
+  let ss: number;
+  let dur: number;
+  if (sc.trimmed) {
+    ss = sc.ss ?? 0.0;
+    dur = sc.dur;
+  } else {
+    const isMacro = hasSpeech
       ? false
-      : (sc.isMacro ?? isMacroCutaway(sc.src, sc.dur, hasSpeech, archetype, sc.dialogue));
-  const ss = hasSpeech
-    ? (sc.ss === 0.5 ? 0.0 : (sc.ss ?? 0.0))
-    : (sc.ss !== undefined ? sc.ss : (isMacro ? 0.5 : 0.0));
-  const dur = hasSpeech ? sc.dur : (isMacro && sc.dur > 1.2 ? 1.0 : sc.dur);
+      : archetype === 'faceless-explainer' || archetype === 'affiliate'
+        ? false
+        : (sc.isMacro ?? isMacroCutaway(sc.src, sc.dur, hasSpeech, archetype, sc.dialogue));
+    ss = hasSpeech
+      ? (sc.ss === 0.5 ? 0.0 : (sc.ss ?? 0.0))
+      : (sc.ss !== undefined ? sc.ss : (isMacro ? 0.5 : 0.0));
+    dur = hasSpeech ? sc.dur : (isMacro && sc.dur > 1.2 ? 1.0 : sc.dur);
+  }
   let vf = sc.zoom ?? sc.vf ?? DEFAULT_SCENE_VF;
   if (idx === 0) {
     vf = `${vf},fade=t=in:st=0:d=0.35`;

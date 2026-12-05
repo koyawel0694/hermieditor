@@ -1,0 +1,30 @@
+{
+  "us_thriller": {
+    "gainDb": -20,
+    "keywords": [
+      "heartbeat_mystery_pulse",
+      "suspense-tension-riser",
+      "heartbeat-stress",
+      "cinematic-boom-trailer"
+    ]
+  },
+  "ph_kababalaghan": {
+    "gainDb": -20,
+    "keywords": [
+      "dramatic_bell_toll",
+      "thunder-rumble",
+      "heartbeat_mystery_pulse",
+      "long_resonance_gong",
+      "suspense-tension-riser"
+    ]
+  },
+  "ph_teleserye": {
+    "gainDb": -20,
+    "keywords": [
+      "sad-violin-solo",
+      "dramatic-violin-climax",
+      "dream-harp-flashback",
+      "wind-chimes-memory"
+    ]
+  }
+}
