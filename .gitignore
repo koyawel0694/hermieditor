@@ -81,3 +81,6 @@ docs/clone-repo/
 docs/research/
 GLOSSARY.md
 docs/adr/
+
+# per-run render temp folders
+.tmp/

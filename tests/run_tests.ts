@@ -23,6 +23,7 @@ const nodeTestSuites = [
   'tests/mixer_args.test.ts',
   'tests/pipeline_args.test.ts',
   'tests/studio_paths.test.ts',
+  'tests/cli_failure.test.ts',
 ];
 
 console.log('============================================================');

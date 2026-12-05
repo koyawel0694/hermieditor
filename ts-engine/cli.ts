@@ -6,33 +6,48 @@
  * Usage:
  *   npx tsx ts-engine/cli.ts --project inbox/story --drama
  *   npx tsx ts-engine/cli.ts --project inbox/demo --aspect-ratio 16:9
+ *   npx tsx ts-engine/cli.ts --project inbox/parot --drama --dry-run      # read-only plan
+ *   npx tsx ts-engine/cli.ts --project inbox/parot --drama --tiers        # also preview + hq
+ *
+ * Output layout (docs/CONTRACT.md section 6):
+ *   <outbox>/<slug>/<slug>-final.mp4
+ *   <outbox>/<slug>/sidecars/{<slug>.ass,<slug>.srt,<slug>_beat_map.csv,render_log.json}
+ *   <outbox>/<slug>/variants/{<slug>-under20mb.mp4,<slug>-hq-48mb.mp4}   (only with --tiers)
+ * Temp files live in <editorDir>/.tmp/<slug>-<runId>/ and are removed when the run ends.
  */
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 
 import {
   detectBestEncoder,
+  getEncoderProbeLog,
 } from './core/hardware.js';
 import {
-  renderProjectFast,
   resolveOutboxPaths,
+  ensureOutboxDirs,
+  encodeTimeline,
+  muxMaster,
+  encodeTiers,
+  resolveSceneTimingAndFilter,
   isMacroCutaway,
   type Scene,
-  type RenderOptions,
   type ArchetypeProfile,
   type OutboxPaths,
 } from './core/pipeline.js';
 import {
   syncScriptToDirectorPlan,
 } from './core/script-parser.js';
+import { resolveStudioDirs, isValidSlug } from './core/studio-paths.js';
 import {
   locateOrExtractVoiceover,
   buildMasterAudio,
+  measureLoudness,
   probeDuration,
+  findProjectBgm,
+  getStockBgmForArchetype,
   type SFXTrack,
   type BGMTrack,
 } from './audio/mixer.js';
@@ -40,7 +55,6 @@ import { generateSubtitles } from './subtitles/captions.js';
 import {
   renderTitleCard,
   renderStatCard,
-  renderInfoCard,
 } from './motion/renderer.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -60,6 +74,7 @@ interface CliConfig {
   dryRun: boolean;
   maxWorkers: number;
   motionCards: boolean;
+  tiers: boolean;
 }
 
 function parseCliArgs(): CliConfig {
@@ -76,6 +91,7 @@ function parseCliArgs(): CliConfig {
       'dry-run': { type: 'boolean', default: false },
       'max-workers': { type: 'string', default: '4' },
       'motion-cards': { type: 'boolean', default: false },
+      tiers: { type: 'boolean', default: false },
       inbox: { type: 'string' },
       outbox: { type: 'string' },
     },
@@ -161,6 +177,25 @@ function parseCliArgs(): CliConfig {
     slug = 'story';
   }
 
+  // CONTRACT v1 slug: ^[a-z0-9_]{3,64}$. An explicit bad slug is an error; a folder name is normalized.
+  if (!isValidSlug(slug)) {
+    if (explicitSlug || explicitStory) {
+      throw new Error(`Slug "${slug}" is not valid. Use 3-64 characters from a-z, 0-9 and _.`);
+    }
+    const normalized = slug.toLowerCase().replace(/[^a-z0-9_]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 64);
+    if (!isValidSlug(normalized)) {
+      throw new Error(`Cannot derive a valid slug from folder "${slug}". Pass --slug <a-z0-9_, 3-64 chars>.`);
+    }
+    console.warn(`[TS-ENGINE] Folder name "${slug}" is not a contract slug; using "${normalized}".`);
+    slug = normalized;
+  }
+  if (detectedEpisode && !/^[A-Za-z0-9_-]{1,32}$/.test(detectedEpisode)) {
+    throw new Error(`Episode "${detectedEpisode}" is not valid. Use 1-32 characters from A-Z, a-z, 0-9, _ and -.`);
+  }
+  if (!fs.existsSync(projectDir) || !fs.statSync(projectDir).isDirectory()) {
+    throw new Error(`Project folder not found: ${projectDir}`);
+  }
+
   const story = explicitStory || slug;
   const episode = detectedEpisode;
 
@@ -227,9 +262,17 @@ function parseCliArgs(): CliConfig {
 
   const isDrama = archetype === 'mini-drama';
   const style = archetype;
-  const aspectRatio = values['aspect-ratio'] === '16:9' ? '16:9' : '9:16';
+  const rawAspect = values['aspect-ratio'] ?? '9:16';
+  if (rawAspect !== '9:16' && rawAspect !== '16:9') {
+    throw new Error(`--aspect-ratio must be 9:16 or 16:9 (got "${rawAspect}").`);
+  }
+  const aspectRatio: '9:16' | '16:9' = rawAspect;
   const dryRun = Boolean(values['dry-run']);
-  const maxWorkers = parseInt(values['max-workers'] || '4', 10);
+  const rawWorkers = values['max-workers'] ?? '4';
+  const maxWorkers = Number(rawWorkers);
+  if (!/^\d+$/.test(rawWorkers) || maxWorkers < 1 || maxWorkers > 32) {
+    throw new Error(`--max-workers must be a whole number from 1 to 32 (got "${rawWorkers}").`);
+  }
 
   return {
     slug,
@@ -244,6 +287,7 @@ function parseCliArgs(): CliConfig {
     dryRun,
     maxWorkers,
     motionCards: Boolean(values['motion-cards']),
+    tiers: Boolean(values.tiers),
   };
 }
 
@@ -422,33 +466,38 @@ export function detectTactileSfx(
   return sfxList;
 }
 
-async function runTsEditor(): Promise<void> {
-  const config = parseCliArgs();
-  const startTime = Date.now();
+// ─────────────────────────────────────────────────────────────────────────────
+// Scene planning (read-only: probes clips, writes nothing)
+// ─────────────────────────────────────────────────────────────────────────────
 
-  console.log('============================================================');
-  console.log(` [TS-EDITOR] Launching TypeScript Engine: slug='${config.slug}'`);
-  console.log(` Archetype: ${config.archetype} | Mode: ${config.isDrama ? 'Mini-Drama (Mode A)' : (config.archetype === 'affiliate' ? 'TikTok Affiliate (Mode C)' : 'Faceless Explainer (Mode B)')} | Aspect: ${config.aspectRatio}`);
-  console.log('============================================================');
+interface ScenePlan {
+  scenes: Scene[];
+  beatMapRows: string[];
+  projectTitle: string;
+  planData: any;
+  transcriptPath: string | null;
+  totalVisualDur: number;
+}
 
-  const outboxPaths = resolveOutboxPaths(config.outboxDir, config.slug, config.episode);
-  const workDir = path.join(outboxPaths.tmpDir, `.${config.slug}_ts_tmp`);
-  fs.mkdirSync(workDir, { recursive: true });
+function findTranscript(config: CliConfig): string | null {
+  const candidates = [
+    path.join(config.projectDir, `${config.slug}.json`),
+    path.join(config.projectDir, `${path.basename(config.projectDir)}.json`),
+    path.join(config.projectDir, 'transcript.json'),
+  ];
+  return candidates.find((p) => fs.existsSync(p)) ?? null;
+}
 
-  // 0. Auto-sync script from 04_BATCH_FULL_VIDEO_MASTER.txt if present
+function readJsonFile(file: string, what: string): any {
   try {
-    const syncRes = syncScriptToDirectorPlan(config.projectDir, config.slug);
-    if (syncRes) {
-      console.log(`[TS-SCRIPT] Successfully parsed 04_BATCH_FULL_VIDEO_MASTER.txt: ${syncRes.parsed.shots.length} shots synchronized.`);
-    }
+    return JSON.parse(fs.readFileSync(file, 'utf-8'));
   } catch (err) {
-    console.warn(`[TS-SCRIPT] Warning syncing script to director plan:`, err);
+    throw new Error(`Could not read ${what} at ${file}: ${err instanceof Error ? err.message : String(err)}`);
   }
+}
 
-  // 1. Prepare visual scene timeline & detect macro cutaways (Update A)
-  console.log(`[TS-VISUAL] Preparing Visual Timeline for '${config.slug}'...`);
-  const allFiles = fs.readdirSync(config.projectDir);
-  const clipFiles = allFiles
+function planScenes(config: CliConfig): ScenePlan {
+  const clipFiles = fs.readdirSync(config.projectDir)
     .filter((f) => /\.(mp4|mov|mkv|webm)$/i.test(f))
     .sort()
     .map((f) => path.join(config.projectDir, f));
@@ -457,122 +506,107 @@ async function runTsEditor(): Promise<void> {
     throw new Error(`No video clips found in ${config.projectDir}`);
   }
 
-  // Color grading & safe-zone scaling per Archetype
+  // Color grading & safe-zone scaling per archetype
   let colorFilter = 'eq=contrast=1.06:brightness=0.01:saturation=1.02';
   if (config.archetype === 'mini-drama') {
-    // Filmic S-curve, lifted deep blacks, teal shadows, warm midtones
     colorFilter = "curves=m='0/0.04 0.25/0.22 0.75/0.82 1/0.98':r='0/0 0.5/0.48 1/1':b='0/0.05 0.5/0.5 1/0.95',eq=contrast=1.08:saturation=1.05";
   } else if (config.archetype === 'faceless-explainer') {
-    // Natural warm papercraft enhancement, no harsh filmic curve
     colorFilter = 'eq=contrast=1.04:brightness=0.01:saturation=1.03';
   } else if (config.archetype === 'affiliate') {
-    // Vibrant, crisp UGC smartphone enhancement
     colorFilter = 'eq=contrast=1.08:brightness=0.02:saturation=1.12';
   }
-
   const safeCrop = config.aspectRatio === '9:16'
     ? 'scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920'
     : 'scale=1920:1080:force_original_aspect_ratio=increase,crop=1920:1080';
+  const defaultVf = `${safeCrop},${colorFilter},fps=30`;
 
   const scenes: Scene[] = [];
   const beatMapRows: string[] = ['beat_id,scene_src,duration_sec,filter'];
-  const planPath = path.join(config.projectDir, 'auto_director_plan.json');
+  const pushBeat = (i: number, baseName: string, dur: number, vf: string) => {
+    beatMapRows.push(`B${String(i + 1).padStart(3, '0')},${baseName},${dur.toFixed(3)},"${vf.replace(/"/g, '""')}"`);
+  };
+
   let projectTitle = '';
   let planData: any = null;
+  const planPath = path.join(config.projectDir, 'auto_director_plan.json');
+  const transcriptPath = findTranscript(config);
 
   if (fs.existsSync(planPath)) {
-    try {
-      planData = JSON.parse(fs.readFileSync(planPath, 'utf-8'));
-      if (planData.project_title) projectTitle = planData.project_title;
-      if (Array.isArray(planData.scenes) && planData.scenes.length > 0) {
-        for (let i = 0; i < planData.scenes.length; i++) {
-          const sc = planData.scenes[i];
-          let resolvedSrc = path.isAbsolute(sc.src) ? sc.src : path.resolve(REPO_ROOT, sc.src);
-          if (!fs.existsSync(resolvedSrc)) {
-            const localCandidate = path.join(config.projectDir, path.basename(resolvedSrc));
-            if (fs.existsSync(localCandidate)) {
-              resolvedSrc = localCandidate;
-            }
-          }
-          const vf = sc.zoom || sc.vf || `${safeCrop},${colorFilter},fps=30`;
-          const baseName = path.basename(resolvedSrc);
-          let rawDur = Number(sc.dur);
-          if (!rawDur || isNaN(rawDur)) {
-            try {
-              rawDur = probeDuration(resolvedSrc);
-            } catch {
-              rawDur = 1.0;
-            }
-          }
-          const hasSpeech = Boolean(sc.hasSpeech || sc.dialogue);
-          const hasVoice = hasSpeech || sc.dialogue != null;
-
-          // If the shot has speech or dialogue, probe duration if rawDur was clamped to <= 1.2s previously
-          if (hasVoice && rawDur <= 1.2) {
-            try {
-              const probed = probeDuration(resolvedSrc);
-              if (probed > 0) rawDur = probed;
-            } catch {}
-          }
-
-          // Determine whether this shot is a macro cutaway
-          const isMacro = sc.isMacro !== undefined
-            ? Boolean(sc.isMacro)
-            : (config.archetype === 'faceless-explainer' || config.archetype === 'affiliate'
-                ? false
-                : isMacroCutaway(baseName, rawDur, false, config.archetype));
-
-          let dur = rawDur;
-          let ss = sc.ss !== undefined ? Number(sc.ss) : 0.0;
-
-          if (isMacro && (hasSpeech || sc.dialogue != null)) {
-            // STRICTLY FORBIDDEN TO TRIM TO 1.0s! Preserve the full clip duration (dur = rawDur) and ss = 0.0.
-            dur = rawDur;
-            ss = 0.0;
-          } else if (isMacro && !hasSpeech && sc.dialogue == null) {
-            // The 1.0s trim must ONLY apply if the macro shot is pure silent B-roll without voice or dialogue.
-            dur = rawDur > 1.2 ? 1.0 : rawDur;
-            ss = sc.ss !== undefined ? Number(sc.ss) : 0.5;
-          }
-
-          const shotNum = typeof sc.shot === 'number' ? sc.shot : (i + 1);
-
-          scenes.push({
-            src: resolvedSrc,
-            dur,
-            ss,
-            zoom: vf,
-            isMacro,
-            hasSpeech: hasVoice,
-            dialogue: sc.dialogue,
-            character: sc.character,
-            shot: shotNum,
-            description: sc.description,
-            archetype: config.archetype,
-            tactileFoley: sc.tactileFoley || null,
-            sfxCue: sc.sfxCue || null,
-            tosOverlay: sc.tosOverlay || null,
-            statCard: sc.statCard || null,
-            stageBeat: sc.stageBeat || null,
-          });
-          beatMapRows.push(`B${String(i + 1).padStart(3, '0')},${baseName},${dur.toFixed(3)},"${vf.replace(/"/g, '""')}"`);
-        }
-      }
-    } catch (err) {
-      console.warn(`[TS-VISUAL] Warning reading auto_director_plan.json, falling back:`, err);
+    planData = readJsonFile(planPath, 'auto_director_plan.json');
+    if (typeof planData.project_title === 'string' && !/^\s*untitled\s*$/i.test(planData.project_title)) {
+      projectTitle = planData.project_title.trim();
+    }
+    if (planData.scenes !== undefined && !Array.isArray(planData.scenes)) {
+      throw new Error(`auto_director_plan.json: "scenes" must be an array.`);
     }
   }
 
-  if (scenes.length === 0) {
-    const transcriptJson = path.join(config.projectDir, `${config.slug}.json`);
-    const fallbackTranscript = path.join(config.projectDir, 'transcript.json');
-    const transcriptPath = fs.existsSync(transcriptJson) ? transcriptJson : (fs.existsSync(fallbackTranscript) ? fallbackTranscript : null);
-    let transcriptData: any = null;
-    if (transcriptPath) {
-      try {
-        transcriptData = JSON.parse(fs.readFileSync(transcriptPath, 'utf-8'));
-      } catch {}
+  if (planData && Array.isArray(planData.scenes) && planData.scenes.length > 0) {
+    for (let i = 0; i < planData.scenes.length; i++) {
+      const sc = planData.scenes[i];
+      if (!sc || typeof sc.src !== 'string' || sc.src.length === 0) {
+        throw new Error(`auto_director_plan.json: scene ${i + 1} has no "src".`);
+      }
+      let resolvedSrc = path.isAbsolute(sc.src) ? sc.src : path.resolve(REPO_ROOT, sc.src);
+      if (!fs.existsSync(resolvedSrc)) {
+        const localCandidate = path.join(config.projectDir, path.basename(resolvedSrc));
+        if (fs.existsSync(localCandidate)) resolvedSrc = localCandidate;
+      }
+      if (!fs.existsSync(resolvedSrc)) {
+        throw new Error(`auto_director_plan.json: scene ${i + 1} source not found: ${sc.src}`);
+      }
+      const vf = sc.zoom || sc.vf || defaultVf;
+      const baseName = path.basename(resolvedSrc);
+      const hasVoice = Boolean(sc.hasSpeech || sc.dialogue) || sc.dialogue != null;
+
+      let rawDur = Number(sc.dur);
+      if (!Number.isFinite(rawDur) || rawDur <= 0 || (hasVoice && rawDur <= 1.2)) {
+        rawDur = probeDuration(resolvedSrc);
+      }
+
+      const isMacro = sc.isMacro !== undefined
+        ? Boolean(sc.isMacro)
+        : (config.archetype === 'faceless-explainer' || config.archetype === 'affiliate'
+            ? false
+            : isMacroCutaway(baseName, rawDur, false, config.archetype));
+
+      let dur = rawDur;
+      let ss = sc.ss !== undefined ? Number(sc.ss) : 0.0;
+      if (!Number.isFinite(ss) || ss < 0) {
+        throw new Error(`auto_director_plan.json: scene ${i + 1} has an invalid "ss" value.`);
+      }
+      if (isMacro && hasVoice) {
+        // Never trim a macro shot that carries speech.
+        dur = rawDur;
+        ss = 0.0;
+      } else if (isMacro) {
+        // Silent macro B-roll is trimmed to 1.0 s.
+        dur = rawDur > 1.2 ? 1.0 : rawDur;
+        ss = sc.ss !== undefined ? Number(sc.ss) : 0.5;
+      }
+
+      scenes.push({
+        src: resolvedSrc,
+        dur,
+        ss,
+        zoom: vf,
+        isMacro,
+        hasSpeech: hasVoice,
+        dialogue: sc.dialogue,
+        character: sc.character,
+        shot: typeof sc.shot === 'number' ? sc.shot : (i + 1),
+        description: sc.description,
+        archetype: config.archetype,
+        tactileFoley: sc.tactileFoley || null,
+        sfxCue: sc.sfxCue || null,
+        tosOverlay: sc.tosOverlay || null,
+        statCard: sc.statCard || null,
+        stageBeat: sc.stageBeat || null,
+      });
+      pushBeat(i, baseName, dur, vf);
     }
+  } else {
+    const transcriptData: any = transcriptPath ? readJsonFile(transcriptPath, 'transcript') : null;
 
     for (let i = 0; i < clipFiles.length; i++) {
       const clip = clipFiles[i];
@@ -599,24 +633,16 @@ async function runTsEditor(): Promise<void> {
 
       let dur = rawDur;
       let ss = 0.0;
-
-      if (isMacro && (hasSpeech || dialogue != null)) {
-        // STRICTLY FORBIDDEN TO TRIM TO 1.0s! Preserve the full clip duration (dur = rawDur) and ss = 0.0.
-        dur = rawDur;
-        ss = 0.0;
-      } else if (isMacro && !hasSpeech && dialogue == null) {
-        // The 1.0s trim must ONLY apply if the macro shot is pure silent B-roll without voice or dialogue.
+      if (isMacro && !hasSpeech && dialogue == null) {
         dur = rawDur > 1.2 ? 1.0 : rawDur;
         ss = 0.5;
       }
-
-      const vf = `${safeCrop},${colorFilter},fps=30`;
 
       scenes.push({
         src: clip,
         dur,
         ss,
-        zoom: vf,
+        zoom: defaultVf,
         isMacro,
         hasSpeech: Boolean(hasSpeech || dialogue != null),
         dialogue,
@@ -629,333 +655,433 @@ async function runTsEditor(): Promise<void> {
         statCard: null,
         stageBeat: null,
       });
-
-      beatMapRows.push(`B${String(i + 1).padStart(3, '0')},${baseName},${dur.toFixed(3)},"${vf.replace(/"/g, '""')}"`);
+      pushBeat(i, baseName, dur, defaultVf);
     }
   }
 
-  const beatMapCsv = outboxPaths.beatMapCsv;
-  fs.writeFileSync(beatMapCsv, beatMapRows.join('\n') + '\n', 'utf-8');
-  const totalVisualDur = scenes.reduce((acc, s) => acc + s.dur, 0);
+  // Timeline duration as the encoder will see it (macro trims applied).
+  const totalVisualDur = scenes.reduce(
+    (acc, sc, i) => acc + resolveSceneTimingAndFilter(sc, i, config.archetype).dur,
+    0
+  );
 
-  // 2. Build tactile / semantic SFX cues across all 69 sounds
-  const tactileSfx = detectTactileSfx(scenes, REPO_ROOT, config.archetype, planData);
-  if (tactileSfx.length > 0) {
-    console.log(`[TS-AUDIO] Queued ${tactileSfx.length} tactical/semantic SFX cues across ${scenes.length} scenes`);
+  return { scenes, beatMapRows, projectTitle, planData, transcriptPath, totalVisualDur };
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Helpers
+// ─────────────────────────────────────────────────────────────────────────────
+
+function modeLabel(config: CliConfig): string {
+  if (config.isDrama) return 'Mini-Drama (Mode A)';
+  return config.archetype === 'affiliate' ? 'TikTok Affiliate (Mode C)' : 'Faceless Explainer (Mode B)';
+}
+
+function pickBgm(config: CliConfig): BGMTrack | undefined {
+  const gainDb = config.archetype === 'mini-drama' ? -20 : -18;
+  const projectBgm = findProjectBgm(config.projectDir);
+  if (projectBgm) {
+    console.log(`[TS-AUDIO] Found project BGM: ${path.basename(projectBgm)}`);
+    return { path: projectBgm, startTime: 0, gainDb };
+  }
+  const stock = getStockBgmForArchetype(config.archetype, REPO_ROOT);
+  if (stock) {
+    console.log(`[TS-AUDIO] Using ${config.archetype} stock BGM: ${path.basename(stock.path)}`);
+    return stock;
+  }
+  console.warn('[TS-AUDIO] No BGM found; mixing voice and SFX only.');
+  return undefined;
+}
+
+/** FFMETADATA1 escaping: '=', ';', '#', '\' and newlines must be backslash-escaped. */
+function escapeFfmeta(s: string): string {
+  return s.replace(/[\\=;#\n]/g, (c) => (c === '\n' ? '\\\n' : `\\${c}`));
+}
+
+function buildChaptersMeta(scenes: Scene[], archetype: ArchetypeProfile, seriesTitle: string): string {
+  const entries: string[] = [];
+  let currentMs = 0;
+  let chapterNum = 1;
+  const durs = scenes.map((sc, i) => Math.round(resolveSceneTimingAndFilter(sc, i, archetype).dur * 1000));
+  for (let i = 0; i < scenes.length; i++) {
+    const sc = scenes[i];
+    const startMs = currentMs;
+    let endMs = startMs + durs[i];
+    if (!sc.isMacro) {
+      const label = sc.description
+        ? sc.description.replace(/\s*\([^)]*\)/, '').trim()
+        : `Shot ${sc.shot || (i + 1)}`;
+      if (i + 1 < scenes.length && scenes[i + 1].isMacro) endMs += durs[i + 1];
+      entries.push(
+        `[CHAPTER]\nTIMEBASE=1/1000\nSTART=${startMs}\nEND=${endMs}\ntitle=${escapeFfmeta(`Chapter ${chapterNum}: ${label}`)}`
+      );
+      chapterNum++;
+    }
+    currentMs += durs[i];
+  }
+  return `;FFMETADATA1\ntitle=${escapeFfmeta(seriesTitle)}\n\n${entries.join('\n\n')}\n`;
+}
+
+/** Copies src to dest through a .partial file so a crash never leaves a half-written final. */
+function publishFile(src: string, dest: string): void {
+  fs.mkdirSync(path.dirname(dest), { recursive: true });
+  const partial = `${dest}.partial`;
+  fs.copyFileSync(src, partial);
+  fs.renameSync(partial, dest);
+}
+
+async function timed<T>(fn: () => Promise<T>): Promise<{ value: T; seconds: number }> {
+  const t0 = performance.now();
+  const value = await fn();
+  return { value, seconds: (performance.now() - t0) / 1000 };
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Dry run: plan only, write nothing
+// ─────────────────────────────────────────────────────────────────────────────
+
+function runDryRun(config: CliConfig, outboxPaths: OutboxPaths): void {
+  console.log('[TS-DRY-RUN] Read-only plan. Nothing is written to the outbox or temp folders.');
+  const plan = planScenes(config);
+  const best = detectBestEncoder();
+  console.log(`[TS-RENDER] Hardware Encoder: ${best.encoder} (${best.type})`);
+  for (const line of getEncoderProbeLog()) console.log(`[TS-RENDER]   ${line}`);
+
+  const cardCount = config.motionCards
+    ? Math.max(1, plan.scenes.filter((s) => s.statCard || s.tosOverlay).length)
+    : 0;
+  const outputs = [
+    outboxPaths.masterFinal,
+    outboxPaths.assCaptions,
+    outboxPaths.srtCaptions,
+    outboxPaths.beatMapCsv,
+    outboxPaths.renderLog,
+    ...(config.tiers ? [outboxPaths.previewMob, outboxPaths.hqFinal] : []),
+  ];
+  console.log(JSON.stringify({
+    status: 'dry-run',
+    slug: config.slug,
+    archetype: config.archetype,
+    aspectRatio: config.aspectRatio,
+    scenes: plan.scenes.length,
+    visualDurationSec: Number(plan.totalVisualDur.toFixed(2)),
+    transcript: plan.transcriptPath,
+    encoder: best.encoder,
+    motionCards: cardCount,
+    tiers: config.tiers,
+    wouldWrite: outputs,
+  }, null, 2));
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Real render
+// ─────────────────────────────────────────────────────────────────────────────
+
+async function renderRun(config: CliConfig, outboxPaths: OutboxPaths, runTmp: string, proDir: string | null): Promise<void> {
+  const t0 = performance.now();
+
+  // 0. Sync 03_WAVE3 / 04_BATCH script into auto_director_plan.json (CONTRACT section 5)
+  try {
+    const syncRes = syncScriptToDirectorPlan(config.projectDir, config.slug, proDir ?? undefined);
+    if (syncRes) {
+      console.log(`[TS-SCRIPT] Script synced: ${syncRes.parsed.shots.length} shots.`);
+    }
+  } catch (err) {
+    console.warn(`[TS-SCRIPT] Script sync skipped: ${err instanceof Error ? err.message : String(err)}`);
   }
 
-  // 2b. Procedural Motion Cards generation if requested via --motion-cards
+  // 1. Visual plan
+  console.log(`[TS-VISUAL] Planning timeline for '${config.slug}'...`);
+  const plan = planScenes(config);
+  const { scenes } = plan;
+  const beatMapTmp = path.join(runTmp, `${config.slug}_beat_map.csv`);
+  fs.writeFileSync(beatMapTmp, plan.beatMapRows.join('\n') + '\n', 'utf-8');
+
+  // 2. SFX cues
+  const tactileSfx = detectTactileSfx(scenes, REPO_ROOT, config.archetype, plan.planData);
+  if (tactileSfx.length > 0) {
+    console.log(`[TS-AUDIO] Queued ${tactileSfx.length} SFX cues across ${scenes.length} scenes`);
+  }
+
+  // 3. Encoder
+  const best = detectBestEncoder();
+  const probeLog = getEncoderProbeLog();
+  console.log(`[TS-RENDER] Hardware Encoder: ${best.encoder} (${best.type})`);
+  for (const line of probeLog) console.log(`[TS-RENDER]   ${line}`);
+
+  const playResX = config.aspectRatio === '9:16' ? 1080 : 1920;
+  const playResY = config.aspectRatio === '9:16' ? 1920 : 1080;
+
+  // 4. Captions
+  const assTmp = path.join(runTmp, `${config.slug}.ass`);
+  const srtTmp = path.join(runTmp, `${config.slug}.srt`);
+  let hasCaptions = false;
+  if (plan.transcriptPath) {
+    generateSubtitles(plan.transcriptPath, assTmp, srtTmp, {
+      archetype: config.archetype,
+      mode: config.archetype,
+      playResX,
+      playResY,
+      title: `${config.slug} Subtitles`,
+      scenes,
+    });
+    hasCaptions = fs.existsSync(assTmp);
+  } else {
+    console.warn('[TS-CAPTIONS] No transcript found; rendering without captions.');
+  }
+
+  // 5. Motion cards (burned in after captions). Cards sit at the top so they never cover captions.
+  const cardFiles: string[] = [];
   if (config.motionCards) {
-    console.log(`[TS-MOTION] Generating procedural motion cards for '${config.slug}'...`);
+    const cardsDir = path.join(runTmp, 'cards');
+    fs.mkdirSync(cardsDir, { recursive: true });
+    let cursor = 0;
     for (let i = 0; i < scenes.length; i++) {
       const sc = scenes[i];
+      const sceneDur = resolveSceneTimingAndFilter(sc, i, config.archetype).dur;
+      const duration = Math.min(3.0, sceneDur);
       if (sc.statCard) {
-        const cardPath = path.join(outboxPaths.sidecarsDir, `${config.slug}_stat_card_scene_${i + 1}.ass`);
+        const assFilePath = path.join(cardsDir, `stat_${i + 1}.ass`);
         await renderStatCard({
           value: sc.statCard,
           label: sc.description || `Scene ${i + 1}`,
           position: 'top-right',
-          duration: Math.min(3.0, sc.dur),
-          assFilePath: cardPath,
+          startTime: cursor,
+          duration,
+          playResX,
+          playResY,
+          assFilePath,
         });
+        cardFiles.push(assFilePath);
       } else if (sc.tosOverlay) {
-        const cardPath = path.join(outboxPaths.sidecarsDir, `${config.slug}_title_card_scene_${i + 1}.ass`);
+        const assFilePath = path.join(cardsDir, `title_${i + 1}.ass`);
         await renderTitleCard({
           title: sc.tosOverlay,
           subtitle: sc.description || undefined,
-          position: 'lower-third',
-          duration: Math.min(3.0, sc.dur),
-          assFilePath: cardPath,
+          position: 'top-left',
+          startTime: cursor,
+          duration,
+          playResX,
+          playResY,
+          assFilePath,
         });
+        cardFiles.push(assFilePath);
       }
+      cursor += sceneDur;
     }
+    if (cardFiles.length === 0) {
+      // No card text in the plan or manifest: open with a title card so --motion-cards always shows.
+      const assFilePath = path.join(cardsDir, 'title_open.ass');
+      await renderTitleCard({
+        title: plan.projectTitle || config.slug.replace(/_/g, ' ').toUpperCase(),
+        position: 'top-left',
+        startTime: 0.2,
+        duration: Math.min(3.0, plan.totalVisualDur),
+        playResX,
+        playResY,
+        assFilePath,
+      });
+      cardFiles.push(assFilePath);
+    }
+    console.log(`[TS-MOTION] Built ${cardFiles.length} motion card(s).`);
   }
 
-  // 3. Parallel Task A: Audio Track Construction (with L-Cut / J-Cut bridging & 00:00 BGM bed)
-  const audioPromise = (async () => {
-    console.log(`[TS-AUDIO] Processing Audio Track for '${config.slug}'...`);
-    const voResult = locateOrExtractVoiceover(config.projectDir, undefined, 48000, scenes, config.archetype);
-    const voPath = voResult.voWavPath;
-    const audioDur = probeDuration(voPath);
+  // 6. Voiceover and target duration
+  const audioTmp = path.join(runTmp, 'audio');
+  fs.mkdirSync(audioTmp, { recursive: true });
+  const vo = await locateOrExtractVoiceover(config.projectDir, undefined, 48000, scenes, config.archetype, audioTmp);
+  const audioDur = probeDuration(vo.voWavPath);
+  const targetDur = audioDur > 0 ? audioDur : plan.totalVisualDur;
 
-    // Look for background music in project folder or BGM suite manifest
-    let bgmConfig: any = undefined;
-    const projectFiles = fs.existsSync(config.projectDir) ? fs.readdirSync(config.projectDir) : [];
-    let customBgmPath: string | null = null;
+  // 7. BGM
+  const bgm = pickBgm(config);
 
-    // Check for audio suite text manifests (e.g. *_BGM_SUITE*.txt)
-    const suiteFiles = projectFiles.filter(f => f.toUpperCase().includes('BGM_SUITE') && f.endsWith('.txt'));
-    for (const sf of suiteFiles) {
-      try {
-        const content = fs.readFileSync(path.join(config.projectDir, sf), 'utf-8');
-        const match = content.match(/([^\r\n"']+\.(?:mp3|wav|m4a|aac|flac))/i);
-        if (match) {
-          const referenced = match[1].trim();
-          const localRef = path.join(config.projectDir, path.basename(referenced));
-          if (fs.existsSync(localRef)) {
-            customBgmPath = localRef;
-            break;
-          }
-          if (fs.existsSync(referenced)) {
-            customBgmPath = referenced;
-            break;
-          }
-        }
-      } catch {}
-    }
-
-    // Check for custom audio files (.mp3, .wav, etc.) not starting with vo/narration/dialogue
-    if (!customBgmPath) {
-      const customBgm = projectFiles.find((f) =>
-        /\.(mp3|wav|m4a|aac|flac)$/i.test(f) &&
-        !/^(vo|voiceover|narration|dialogue|audio|concatenated_vo)\b/i.test(f) &&
-        !f.startsWith('.') &&
-        !f.startsWith('scene_') &&
-        !f.startsWith('macro_')
-      );
-      if (customBgm) {
-        customBgmPath = path.join(config.projectDir, customBgm);
-      }
-    }
-
-    if (customBgmPath) {
-      console.log(`[TS-AUDIO] Found custom project BGM: ${path.basename(customBgmPath)}`);
-      bgmConfig = {
-        path: customBgmPath,
-        startTime: 0.0,
-        gainDb: config.archetype === 'mini-drama' ? -20 : -18,
-      };
-    } else {
-      // Fallback based on archetype:
-      let fallbackBgmPath: string | null = null;
-      const gainDb = config.archetype === 'mini-drama' ? -20 : -18;
-
-      if (config.archetype === 'mini-drama') {
-        const p = path.join(REPO_ROOT, 'my-sounds', 'mini-drama', 'sad-violin-solo.mp3');
-        if (fs.existsSync(p)) fallbackBgmPath = p;
-      } else if (config.archetype === 'faceless-explainer') {
-        const p1 = path.join(REPO_ROOT, 'my-sounds', 'mini-drama', 'wind-chimes-memory.mp3');
-        const p2 = path.join(REPO_ROOT, 'my-sounds', 'mini-drama', 'dream-harp-flashback.mp3');
-        if (fs.existsSync(p1)) fallbackBgmPath = p1;
-        else if (fs.existsSync(p2)) fallbackBgmPath = p2;
-      } else if (config.archetype === 'affiliate') {
-        const p1 = path.join(REPO_ROOT, 'my-sounds', 'explainer', 'upbeat-corporate-preview.mp3');
-        const p2 = path.join(REPO_ROOT, 'my-sounds', 'us-niche', 'rizz-sound.mp3');
-        if (fs.existsSync(p1)) fallbackBgmPath = p1;
-        else if (fs.existsSync(p2)) fallbackBgmPath = p2;
-      }
-
-      if (fallbackBgmPath) {
-        console.log(`[TS-AUDIO] Using archetype (${config.archetype}) fallback BGM: ${path.basename(fallbackBgmPath)}`);
-        bgmConfig = {
-          path: fallbackBgmPath,
-          startTime: 0.0,
-          gainDb,
-        };
-      }
-    }
-
-    const masterAudioPath = path.join(workDir, `${config.slug}_master_audio.wav`);
-    const masterAudioSidecar = path.join(outboxPaths.sidecarsDir, `${config.slug}_master_audio.wav`);
-    if (config.dryRun) {
-      fs.writeFileSync(masterAudioPath, Buffer.alloc(128));
-      fs.writeFileSync(masterAudioSidecar, Buffer.alloc(128));
-    } else {
-      await buildMasterAudio({
-        voiceoverPath: voPath,
-        bgmPath: bgmConfig,
-        sfxList: tactileSfx,
-        outputPath: masterAudioPath,
-        totalDuration: audioDur,
-        mode: config.archetype,
-        archetype: config.archetype,
-        scenes,
-      });
-      if (fs.existsSync(masterAudioPath)) {
-        fs.copyFileSync(masterAudioPath, masterAudioSidecar);
-      }
-    }
-
-    // Captions (ASS & SRT) with dynamic recalculation for trimmed macro cutaways (Update D)
-    const transcriptJson = path.join(config.projectDir, `${config.slug}.json`);
-    const fallbackTranscript = path.join(config.projectDir, 'transcript.json');
-    const transcriptPath = fs.existsSync(transcriptJson) ? transcriptJson : fallbackTranscript;
-
-    const assOut = outboxPaths.assCaptions;
-    const srtOut = outboxPaths.srtCaptions;
-
-    if (fs.existsSync(transcriptPath)) {
-      generateSubtitles(transcriptPath, assOut, srtOut, {
-        archetype: config.archetype,
-        mode: config.archetype,
-        playResX: config.aspectRatio === '9:16' ? 1080 : 1920,
-        playResY: config.aspectRatio === '9:16' ? 1920 : 1080,
-        title: `${config.slug} Subtitles`,
-        scenes,
-      });
-    } else if (config.dryRun) {
-      if (!fs.existsSync(assOut)) fs.writeFileSync(assOut, '; dry-run\n', 'utf-8');
-      if (!fs.existsSync(srtOut)) fs.writeFileSync(srtOut, '1\n00:00:00,000 --> 00:00:01,000\ndry-run\n', 'utf-8');
-    }
-
-    return {
-      voPath,
-      masterAudioPath,
-      audioDur,
-      assOut: fs.existsSync(assOut) ? assOut : undefined,
-      srtOut: fs.existsSync(srtOut) ? srtOut : undefined,
-    };
-  })();
-
-  const [audioRes] = await Promise.all([audioPromise]);
-
-  const targetDur = audioRes.audioDur || totalVisualDur;
-  const bestEncoder = detectBestEncoder();
-  console.log(`[TS-RENDER] Hardware Encoder: ${bestEncoder.encoder} (${bestEncoder.type})`);
-
-  let masterFinal = outboxPaths.masterFinal;
-  let previewMob = outboxPaths.previewMob;
-  let hqFinal = outboxPaths.hqFinal;
-  let mobile45mb = outboxPaths.mobile45mb;
-
-  if (config.dryRun) {
-    for (const p of [masterFinal, previewMob, hqFinal, mobile45mb]) {
-      fs.writeFileSync(p, Buffer.alloc(128));
-    }
-  } else {
-    // 4. Single-pass high-speed GPU multi-tier render
-    const renderRes = await renderProjectFast({
-      scenes,
-      masterAudio: audioRes.masterAudioPath,
-      assCaptions: audioRes.assOut,
-      targetDur,
-      outboxDir: config.outboxDir,
-      outboxPaths,
+  // 8. Audio mix and video encode run at the same time
+  console.log('[TS-RENDER] Mixing audio and encoding video in parallel...');
+  const masterAudioPath = path.join(runTmp, `${config.slug}_master_audio.wav`);
+  const videoTmp = path.join(runTmp, `${config.slug}-video.mp4`);
+  const [audioSettled, videoSettled] = await Promise.allSettled([
+    timed(() => buildMasterAudio({
       slug: config.slug,
-      episode: config.episode,
-      maxWorkers: config.maxWorkers,
+      inboxDir: config.projectDir,
+      voiceoverPath: vo.voWavPath,
+      bgmPath: bgm,
+      sfxList: tactileSfx,
+      outputPath: masterAudioPath,
+      totalDuration: audioDur,
+      mode: config.archetype,
       archetype: config.archetype,
-    });
+      scenes,
+      tempDir: audioTmp,
+    })),
+    timed(() => encodeTimeline({
+      scenes,
+      workDir: runTmp,
+      outPath: videoTmp,
+      assFiles: [...(hasCaptions ? [assTmp] : []), ...cardFiles],
+      targetDur,
+      encoderType: best.type,
+      archetype: config.archetype,
+    })),
+  ]);
+  if (audioSettled.status === 'rejected') throw audioSettled.reason;
+  if (videoSettled.status === 'rejected') throw videoSettled.reason;
+  const audioRes = audioSettled.value;
+  const videoRes = videoSettled.value;
+  console.log(`[TS-AUDIO] Mix done in ${audioRes.seconds.toFixed(1)}s at ${audioRes.value.measuredLufs.toFixed(1)} LUFS`);
+  console.log(`[TS-RENDER] Video encoded once with ${videoRes.value.encoder} in ${videoRes.seconds.toFixed(1)}s`);
 
-    masterFinal = renderRes.master;
-    previewMob = renderRes.preview;
-    hqFinal = renderRes.hq;
-
-    // Multi-episode compilation & MP4 chapter markers (Rule 8)
-    if (config.archetype === 'mini-drama' && fs.existsSync(masterFinal)) {
-      const chaptersMeta = path.join(outboxPaths.sidecarsDir, 'chapters.txt');
-
-      let currentMs = 0;
-      let chapterNum = 1;
-      const chapterEntries: string[] = [];
-
-      for (let i = 0; i < scenes.length; i++) {
-        const sc = scenes[i];
-        const sceneDurMs = Math.round(sc.dur * 1000);
-        const startMs = currentMs;
-        let endMs = startMs + sceneDurMs;
-
-        if (!sc.isMacro) {
-          let chapterTitle = sc.description
-            ? `Chapter ${chapterNum}: ${sc.description.replace(/\s*\([^)]*\)/, '')}`
-            : `Chapter ${chapterNum}: Shot ${sc.shot || (i + 1)}`;
-          if (config.slug === 'parot') {
-            if (sc.shot === 1) chapterTitle = 'Chapter 1: The Innocent Question';
-            else if (sc.shot === 3) chapterTitle = 'Chapter 2: The Feast of Praise';
-            else if (sc.shot === 5) chapterTitle = 'Chapter 3: The Abandonment in the Storm';
-            else if (sc.shot === 7) chapterTitle = 'Chapter 4: The Golden Rule';
-            else if (sc.shot === 8) chapterTitle = 'Chapter 5: Tested by Fire';
-          }
-
-          if (i + 1 < scenes.length && scenes[i + 1].isMacro) {
-            endMs += Math.round(scenes[i + 1].dur * 1000);
-          }
-
-          chapterEntries.push(`[CHAPTER]\nTIMEBASE=1/1000\nSTART=${startMs}\nEND=${endMs}\ntitle=${chapterTitle}`);
-          chapterNum++;
-        }
-        currentMs += sceneDurMs;
-      }
-
-      const seriesTitle = projectTitle || (config.slug === 'parot'
-        ? "The False Friend's Shadow: Episode 01 - Gold Tested by Fire"
-        : `${config.slug.toUpperCase()}: Episode 01`);
-      const metaContent = `;FFMETADATA1\ntitle=${seriesTitle}\n\n${chapterEntries.join('\n\n')}\n`;
-      fs.writeFileSync(chaptersMeta, metaContent, 'utf-8');
-      const taggedMaster = path.join(workDir, `${config.slug}_with_chapters.mp4`);
-      try {
-        execFileSync('ffmpeg', [
-          '-y',
-          '-i', masterFinal,
-          '-i', chaptersMeta,
-          '-map_metadata', '1',
-          '-codec', 'copy',
-          taggedMaster
-        ], { stdio: 'pipe' });
-        if (fs.existsSync(taggedMaster)) {
-          fs.copyFileSync(taggedMaster, masterFinal);
-          fs.copyFileSync(taggedMaster, path.join(outboxPaths.sidecarsDir, `${config.slug}_with_chapters.mp4`));
-        }
-      } catch (err) {
-        console.warn('[TS-RENDER] Warning: could not inject MP4 chapter metadata:', err);
-      }
-    }
-
-    // Telegram stream copy
-    if (fs.existsSync(previewMob)) {
-      fs.copyFileSync(previewMob, mobile45mb);
-    }
+  // 9. Chapters (mini-drama only)
+  let chaptersMeta: string | undefined;
+  if (config.archetype === 'mini-drama') {
+    chaptersMeta = path.join(runTmp, 'chapters.txt');
+    const seriesTitle = plan.projectTitle || `${config.slug.toUpperCase()}${config.episode ? `: ${config.episode}` : ''}`;
+    fs.writeFileSync(chaptersMeta, buildChaptersMeta(scenes, config.archetype, seriesTitle), 'utf-8');
   }
 
-  const elapsedSec = (Date.now() - startTime) / 1000;
+  // 10. Mux (stream copy, no second video encode) and measure the final loudness
+  const masterTmp = path.join(runTmp, `${config.slug}-final.mp4`);
+  const mux = await timed(() => muxMaster({
+    videoPath: videoRes.value.outPath,
+    audioPath: masterAudioPath,
+    outPath: masterTmp,
+    targetDur,
+    chaptersMeta,
+  }));
+  const finalLoudness = await measureLoudness(masterTmp);
+  console.log(`[TS-AUDIO] Final master loudness: ${finalLoudness.integratedLufs.toFixed(1)} LUFS, true peak ${finalLoudness.truePeakDb.toFixed(1)} dBTP`);
+
+  // 11. Optional preview / hq tiers
+  let tiersSeconds: number | null = null;
+  const previewTmp = path.join(runTmp, `${config.slug}-under20mb.mp4`);
+  const hqTmp = path.join(runTmp, `${config.slug}-hq-48mb.mp4`);
+  if (config.tiers) {
+    const tiers = await timed(() => encodeTiers({
+      masterPath: masterTmp,
+      previewPath: previewTmp,
+      hqPath: hqTmp,
+      encoderType: videoRes.value.encoderType,
+    }));
+    tiersSeconds = tiers.seconds;
+  }
+
+  // 12. Publish to outbox/<slug>/ (CONTRACT section 6)
+  ensureOutboxDirs(outboxPaths, config.tiers);
+  publishFile(masterTmp, outboxPaths.masterFinal);
+  publishFile(beatMapTmp, outboxPaths.beatMapCsv);
+  if (hasCaptions) {
+    publishFile(assTmp, outboxPaths.assCaptions);
+    if (fs.existsSync(srtTmp)) publishFile(srtTmp, outboxPaths.srtCaptions);
+  }
+  if (config.tiers) {
+    publishFile(previewTmp, outboxPaths.previewMob);
+    publishFile(hqTmp, outboxPaths.hqFinal);
+  }
+
+  // 13. render_log.json
+  const elapsedSec = (performance.now() - t0) / 1000;
+  const renderLog = {
+    schema: 'hermieditor.render_log.v1',
+    createdAt: new Date().toISOString(),
+    slug: config.slug,
+    episode: config.episode ?? null,
+    archetype: config.archetype,
+    aspectRatio: config.aspectRatio,
+    encoder: {
+      name: videoRes.value.encoder,
+      type: videoRes.value.encoderType,
+      hwaccel: best.hwaccel ?? null,
+      probeLog,
+    },
+    masterVideoEncodes: 1,
+    audio: {
+      targetLufs: -14,
+      mixLufs: audioRes.value.measuredLufs,
+      mixTruePeakDb: audioRes.value.truePeakDb,
+      finalLufs: finalLoudness.integratedLufs,
+      finalTruePeakDb: finalLoudness.truePeakDb,
+      bgm: bgm ? path.basename(bgm.path) : null,
+      sfxCount: tactileSfx.length,
+    },
+    durationSec: Number(targetDur.toFixed(3)),
+    scenes: scenes.length,
+    captions: hasCaptions,
+    motionCards: cardFiles.length,
+    tiers: config.tiers,
+    timingsSec: {
+      audioMix: Number(audioRes.seconds.toFixed(2)),
+      videoEncode: Number(videoRes.seconds.toFixed(2)),
+      mux: Number(mux.seconds.toFixed(2)),
+      tiers: tiersSeconds === null ? null : Number(tiersSeconds.toFixed(2)),
+      total: Number(elapsedSec.toFixed(2)),
+    },
+    outputs: {
+      master: outboxPaths.masterFinal,
+      ass: hasCaptions ? outboxPaths.assCaptions : null,
+      srt: hasCaptions && fs.existsSync(outboxPaths.srtCaptions) ? outboxPaths.srtCaptions : null,
+      beatMap: outboxPaths.beatMapCsv,
+      preview: config.tiers ? outboxPaths.previewMob : null,
+      hq: config.tiers ? outboxPaths.hqFinal : null,
+    },
+  };
+  const logTmp = path.join(runTmp, 'render_log.json');
+  fs.writeFileSync(logTmp, JSON.stringify(renderLog, null, 2) + '\n', 'utf-8');
+  publishFile(logTmp, outboxPaths.renderLog);
 
   console.log('============================================================');
   console.log(` [TS-EDITOR FINISHED] Elapsed: ${elapsedSec.toFixed(2)}s`);
-  console.log(` Master:  ${masterFinal}`);
-  console.log(` Captions: ${audioRes.assOut || 'None'}`);
-  console.log('============================================================\n');
+  console.log(` Master:     ${outboxPaths.masterFinal}`);
+  console.log(` Encoder:    ${videoRes.value.encoder} (1 video encode)`);
+  console.log(` Loudness:   ${finalLoudness.integratedLufs.toFixed(1)} LUFS`);
+  console.log(` Render log: ${outboxPaths.renderLog}`);
+  console.log('============================================================');
+}
 
-  const receipt = {
-    status: 'success',
-    engine: 'typescript',
-    slug: config.slug,
-    story: config.story,
-    episode: config.episode,
-    archetype: config.archetype,
-    isDrama: config.isDrama,
-    aspectRatio: config.aspectRatio,
-    durationSec: Number(targetDur.toFixed(2)),
-    elapsedSec: Number(elapsedSec.toFixed(2)),
-    gpuEncoder: bestEncoder.encoder,
-    gpuType: bestEncoder.type,
-    paths: {
-      projectOutbox: outboxPaths.projectOutbox,
-      finalDir: outboxPaths.finalDir,
-      variantsDir: outboxPaths.variantsDir,
-      sidecarsDir: outboxPaths.sidecarsDir,
-      tmpDir: outboxPaths.tmpDir,
-      masterFinal,
-      previewMob,
-      hqFinal,
-      mobile45mb,
-      assCaptions: audioRes.assOut,
-      srtCaptions: audioRes.srtOut,
-      beatMapCsv,
-    },
-    master: masterFinal,
-    preview: previewMob,
-    hq: hqFinal,
-    mobileStream: mobile45mb,
-    captionsAss: audioRes.assOut,
-    captionsSrt: audioRes.srtOut,
-    beatMapCsv: beatMapCsv,
-    scenesCount: scenes.length,
+async function runTsEditor(): Promise<void> {
+  const config = parseCliArgs();
+
+  console.log('============================================================');
+  console.log(` [TS-EDITOR] slug='${config.slug}'`);
+  console.log(` Archetype: ${config.archetype} | Mode: ${modeLabel(config)} | Aspect: ${config.aspectRatio}`);
+  console.log('============================================================');
+
+  const outboxPaths = resolveOutboxPaths(config.outboxDir, config.slug, config.episode);
+
+  if (config.dryRun) {
+    runDryRun(config, outboxPaths);
+    return;
+  }
+
+  const studio = resolveStudioDirs(REPO_ROOT);
+  const runId = `${Date.now().toString(36)}${process.pid.toString(36)}`;
+  const runTmp = path.join(studio.editorDir, '.tmp', `${config.slug}-${runId}`);
+  fs.mkdirSync(runTmp, { recursive: true });
+
+  const cleanup = () => {
+    try {
+      fs.rmSync(runTmp, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 });
+    } catch (err) {
+      console.warn(`[TS-EDITOR] Could not remove temp folder ${runTmp}: ${err instanceof Error ? err.message : String(err)}`);
+    }
   };
+  const onSignal = (sig: NodeJS.Signals) => {
+    console.error(`[TS-EDITOR] ${sig} received; removing temp folder.`);
+    cleanup();
+    process.exit(130);
+  };
+  process.once('SIGINT', onSignal);
+  process.once('SIGTERM', onSignal);
 
-  console.log(JSON.stringify(receipt, null, 2));
+  try {
+    await renderRun(config, outboxPaths, runTmp, studio.proDir);
+  } finally {
+    process.removeListener('SIGINT', onSignal);
+    process.removeListener('SIGTERM', onSignal);
+    cleanup();
+  }
 }
 
 runTsEditor().catch((err) => {
-  console.error('[TS-EDITOR FATAL ERROR]:', err);
+  console.error(`[TS-EDITOR FATAL ERROR]: ${err instanceof Error ? err.message : String(err)}`);
   process.exit(1);
 });

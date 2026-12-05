@@ -18,9 +18,9 @@ HermiEditor is an adaptive video editing suite for Hermes Agent, covering 16:9 l
 - `inbox/`: Working folder where raw video footage and voiceover tracks are placed (`inbox/<slug>/`).
 - `outbox/`: Requested master `<slug>-final.mp4` plus relevant `.srt`/`.ass` sidecars; extra compression tiers only when requested.
 - `my-sounds/`: Curated 69-sound library (`mini-drama/`, `explainer/`, `us-niche/`), indexed in `catalog.json`.
-- `templates/`: Boilerplate scripts and planning templates (`adaptive-long-form-visual-beat-map.csv`, `adaptive-explainer-project-brief.md`, `generate_captions.py`, `build_audio.py`, `render_pipeline.py`, and high-speed `fast_render_pipeline.py`).
+- `templates/`: Boilerplate scripts and planning templates (`adaptive-long-form-visual-beat-map.csv`, `adaptive-explainer-project-brief.md`; the old Python pipeline templates are in `archive/`).
 - `references/`: Reference playbooks including `adaptive-long-form-explainer-motion-design.md`.
-- `tools/`: Free word-level transcription via Groq or local faster-whisper, GPU probe (`hardware_accel.py`), smart-cut (`smart_cut.py`), and auto-director (`auto_director.py`).
+- `tools/`: Free word-level transcription via Groq (`transcribe.mjs`) or local faster-whisper (`transcribe_local.py`). The old Python GPU probe, smart-cut and auto-director are in `archive/`.
 - `kit/`: Herk Edit Kit engine (sparse-checked-out for HyperFrames and motion cards).
 
 ### Universal Trigger: "Edit this mini drama series" or alike prompts
@@ -60,7 +60,7 @@ When the user asks you to edit a video:
     - Captions depend on format: long-form subtitles/sidecars rather than forced karaoke; dynamic phrase emphasis for Shorts/Reels where useful; accurate dialogue subtitles for mini-drama. Verify names, numbers and language.
     - Use format-specific safe zones and follow the requested aspect ratio.
 5. **Master Audio & Video Assembly**:
-    - Launch the **High-Speed Hybrid Engine** (`npx tsx ts-engine/cli.ts --project inbox/<slug> [flags]` or `python tools/swarm_editor.py --project inbox/<slug> [flags]`):
+    - Launch the **High-Speed Hybrid Engine** (`npx tsx ts-engine/cli.ts --project inbox/<slug> [flags]`):
       * Automatically masters dialogue (-14 LUFS, 80Hz highpass, +2.5dB at 2.8kHz).
       * Automatically levels and ducks BGM to -18 dBFS with 1.2kHz notch.
       * Automatically burns subtitles (static 46pt MarginV=280 for drama, dynamic gold/cyan karaoke for shorts).

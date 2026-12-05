@@ -12,11 +12,10 @@
 - **Mastered Voiceover & Sensitive Sidechain Ducking**: Spoken dialogue is always front-and-center (80Hz highpass, +2.5dB vocal presence boost at 2.8kHz, normalized to -14 LUFS). Background music instantly ducks 6–10 dB whenever a character speaks.
 - **Curated 69-Sound SFX Library**: Includes pre-indexed sound effects for explainers, dramatic mini-series, and comedic accents (`my-sounds/`), indexed in `catalog.json`.
 - **Artifact Cleansing**: Automatically detects and trims AI video generator glitches (such as the Google Flow / Omni 1.1 Flash 0.3s character reference image flash).
-- **Multi-Tier Deliverables**:
-  - `*-final.mp4`: Master 1080x1920 @ 30fps high fidelity.
-  - `*-under20mb.mp4`: Encoded for seamless inline streaming and mobile preview.
-  - `*-hq-48mb.mp4`: High-bitrate master strictly under Telegram's 50MB bot upload limit.
-  - `*.ass` & `*.srt`: Standalone subtitles exported to both `inbox/` and `outbox/`.
+- **Deliverables** (layout in `docs/CONTRACT.md` section 6):
+  - `outbox/<slug>/<slug>-final.mp4`: master, 1080x1920 at 30 fps, audio at -14 LUFS.
+  - `outbox/<slug>/sidecars/`: `<slug>.ass`, `<slug>.srt`, `<slug>_beat_map.csv` and `render_log.json`.
+  - `outbox/<slug>/variants/<slug>-under20mb.mp4` and `<slug>-hq-48mb.mp4`: only with `--tiers`.
 
 ---
 
@@ -26,7 +25,7 @@
 
 - **FFmpeg & FFprobe**: `sudo apt install ffmpeg` / `brew install ffmpeg` / `winget install Gyan.FFmpeg`
 - **Node.js 18+**: `https://nodejs.org`
-- **Python 3.10+**: `pip install numpy scipy faster-whisper`
+- **Python 3.10+** (optional): only for local transcription with `tools/transcribe_local.py` (`pip install faster-whisper`)
 - **Git**
 
 ### 2. Clone & Run Setup
@@ -60,6 +59,33 @@ HermiEditor includes local transcription via `faster-whisper`. For ultra-fast cl
    node tools/transcribe.mjs inbox/my-project/clip.mp4 --language en
    ```
    The key is read from the environment only and is never printed.
+
+---
+
+## 🛠 Render engine CLI
+
+```bash
+npx tsx ts-engine/cli.ts --project inbox/<slug> [flags]
+```
+
+| Flag | Meaning |
+|---|---|
+| `--drama` / `--archetype <mini-drama\|faceless-explainer\|affiliate>` | Edit style. Without it, the style comes from `ASSET_MANIFEST.json`. |
+| `--aspect-ratio 9:16\|16:9` | Output shape (default `9:16`). Other values are rejected. |
+| `--motion-cards` | Burn title and stat cards into the video. Card text comes from `tosOverlay` / `statCard` in `auto_director_plan.json` or `shots[].card` in `ASSET_MANIFEST.json`; with none, an opening title card is added. |
+| `--tiers` | Also encode the `under20mb` and `hq-48mb` variants from the master. Off by default. |
+| `--dry-run` | Read-only: plans scenes, probes the encoder and prints what it would write. Writes nothing. |
+| `--outbox <dir>` | Outbox root (default `outbox/`). Use a temp folder for test renders. |
+| `--slug <name>` | Contract slug, `^[a-z0-9_]{3,64}$`. A folder name that is not a valid slug is normalized with a warning. |
+
+How a render runs:
+- The video is encoded once (one ffmpeg process, hardware encoder when it works) while the audio mix runs at the same time. A stream-copy mux joins them.
+- The encoder probe tries `h264_qsv` with an 8 s timeout and one retry; the chosen encoder is printed and written to `render_log.json`.
+- Every ffmpeg call is checked and has a timeout. A failure stops the render with the ffmpeg error.
+- Work files go to `.tmp/<slug>-<runId>/` and are removed when the run ends, even on failure. Finals are copied into the outbox only after everything succeeded.
+- Studio folders come from `STUDIO_PRO_DIR` / `STUDIO_EDITOR_DIR`, then `../studio.json`, then a sibling `pro/` folder. The script is read from `03_WAVE3_FULL_VIDEO_BATCH.txt`, with `04_BATCH_FULL_VIDEO_MASTER.txt` as a fallback.
+
+The old 45 MB Telegram copy and the master audio `.wav` sidecar are no longer written. The legacy Python engine is in `archive/`.
 
 ---
 
@@ -101,15 +127,14 @@ hermieditor/
 │   ├── explainer/
 │   ├── mini-drama/
 │   └── us-niche/
+├── ts-engine/                # Render engine (TypeScript): cli.ts, core/, audio/, motion/, subtitles/
 ├── tools/                    # Transcription tools (Groq + faster-whisper)
 │   ├── transcribe.mjs
 │   └── transcribe_local.py
-├── templates/                # Production pipeline templates
-│   ├── generate_captions.py
-│   ├── build_audio.py
-│   └── render_pipeline.py
+├── templates/                # Planning templates (briefs, beat maps)
+├── archive/                  # Legacy Python engine and smart-cut prototype (not maintained)
 ├── inbox/                    # Drop raw footage here
-├── outbox/                   # Finished videos and subtitles land here
+├── outbox/<slug>/            # Finished videos; sidecars/ and variants/ per slug
 ├── my-style.md               # User style preferences
 ├── my-rules.md               # Cumulative revision rules
 ├── setup.sh                  # Linux/macOS setup wrapper
