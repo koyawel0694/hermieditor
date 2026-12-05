@@ -20,7 +20,7 @@ HermiEditor is an adaptive video editing suite for Hermes Agent, covering 16:9 l
 - `my-sounds/`: Curated 69-sound library (`mini-drama/`, `explainer/`, `us-niche/`), indexed in `catalog.json`.
 - `templates/`: Boilerplate scripts and planning templates (`adaptive-long-form-visual-beat-map.csv`, `adaptive-explainer-project-brief.md`; the old Python pipeline templates are in `archive/`).
 - `references/`: Reference playbooks including `adaptive-long-form-explainer-motion-design.md`.
-- `tools/`: Free word-level transcription via Groq (`transcribe.mjs`) or local faster-whisper (`transcribe_local.py`). The old Python GPU probe, smart-cut and auto-director are in `archive/`.
+- `tools/`: Free word-level transcription via Groq (`transcribe.mjs`) or local faster-whisper (`transcribe_local.py`); `smooth_ken_burns.py` is the subpixel Ken Burns and camera-move engine (no FFmpeg `zoompan` stair-stepping). The old Python GPU probe, smart-cut and auto-director are in `archive/`.
 - `kit/`: Herk Edit Kit engine (sparse-checked-out for HyperFrames and motion cards).
 
 ### Universal Trigger: "Edit this mini drama series" or alike prompts
@@ -44,7 +44,7 @@ When John says **"Edit this mini drama series"** (or provides an episodic drama 
 6. Motivated transitions: Hard cuts for continuous action/dialogue; dip to black (0.4s–0.5s) for location/act shifts; 1.5s freeze-frame hold on cliffhangers.
 7. Subtitles: Static, elegant, 46pt Liberation Sans Bold at MarginV=280 lower-third safe zone, burned + .ass/.srt sidecars.
 8. Multi-episode compilation: Compile all episodes into 1 unified feature film with MP4 chapter markers.
-9. Deliverables: Master `<slug>-final.mp4` + Telegram mobile stream `<slug>-final-45mb.mp4` tagged with `MEDIA:/home/john/Documents/hermieditor/outbox/<slug>-final-45mb.mp4`.
+9. Deliverables: Master `<slug>-final.mp4` + Telegram mobile stream `<slug>-final-45mb.mp4` tagged with `MEDIA:<repo>/outbox/<slug>-final-45mb.mp4`.
 
 ## How Hermes Operates HermiEditor
 
@@ -68,5 +68,6 @@ When the user asks you to edit a video:
       * Single-pass GPU composite (Intel QSV / NVENC) rendering Master, Preview, and HQ exports in under 60 seconds.
 6. **Composite & Export Deliverables**:
     - Match requested/project ratio: standard 16:9 long-form is typically 1920x1080; 9:16 vertical is typically 1080x1920; preserve source/project FPS where practical.
+    - **Butter-Smooth Motion Standard**: For any still images, diorama push-ins, or Ken Burns moves, strictly forbid FFmpeg's native `zoompan` filter. Render using `tools/smooth_ken_burns.py` with floating-point subpixel coordinates and cubic S-curve easing (`3p^2 - 2p^3`) to ensure fluid, jitter-free motion.
     - Deliver one requested master plus relevant subtitle sidecars by default. Avoid extra compression tiers or alternate ratios unless requested.
     - Inspect the actual final render for dimensions, duration, A/V sync, audio mapping, captions, motion graphics, artifacts and end frame.

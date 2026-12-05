@@ -78,3 +78,29 @@ For episodic mini-dramas triggered by "Edit this mini drama series" or alike pro
 1. **Mandatory SPEC.md in Planning**: Before executing any feature, pipeline expansion, or implementation, always create a `SPEC.md` (or `specs/<feature>-spec.md`) using `templates/spec-template.md`. The spec must define the objective, granular task list, parallel tracks, and acceptance criteria.
 2. **Multi-Parallel Sub-Agent Execution**: The main agent acts as the Lead Orchestrator. When implementation starts, the Orchestrator divides the spec into independent tracks and launches as many parallel sub-agents as necessary to execute tasks concurrently.
 3. **Zero-Omission Mandate**: Every task in the `SPEC.md` must be thoroughly executed, validated, and accounted for by the Orchestrator before reporting completion.
+
+## Rule 18 — Butter-Smooth Subpixel Ken Burns (Anti-Stair-Stepping & Zero `zoompan` Jitter Rule)
+For all still image animations, document moves, archival photos, diorama push-ins, map explorations, and Ken Burns shots:
+1. **Strictly Prohibit Native FFmpeg `zoompan` for Slow Cinematic Moves**:
+   - The native FFmpeg `zoompan` filter truncates viewport coordinates `x` and `y` to integers (`int(x)`, `int(y)`).
+   - On slow cinematic moves (e.g. 5–15% zoom over 3–6 seconds, where velocity is <0.5 px/frame), the viewport freezes for 3–4 frames before jumping 1 whole pixel. This creates an effective 8–10 fps stair-stepping judder that induces dizziness, eye strain, and motion sickness.
+2. **Mandate IEEE 754 Floating-Point Subpixel Rendering**:
+   - All image zooms, pans, tilts, drifts, and shakes must be rendered using floating-point subpixel viewports with bicubic/lanczos interpolation.
+   - Use the dedicated HermiEditor tool:
+     `python3 tools/smooth_ken_burns.py <input.jpg> <output.mp4> --frames <N> --fps 24 --motion <recipe> --scale <factor>`
+     or batch render multiple shots via JSON manifest:
+     `python3 tools/smooth_ken_burns.py --manifest <shots.json>`
+3. **Cubic / Quintic S-Curve Easing Required**:
+   - Never use linear zoom velocity (`ease = p`). Motion must ramp smoothly with zero velocity at start and end using cubic easing (`ease_in_out_cubic = 3p^2 - 2p^3`) or quintic easing (`6p^5 - 15p^4 + 10p^3`).
+4. **Supported Motion Recipes in `smooth_ken_burns.py`**:
+   - `zoom_in`: Smooth cinematic push-in (default 1.16x scale).
+   - `zoom_out`: Smooth pull-back reveal.
+   - `zoom_in_hold`: Eased zoom over first 70% of duration, followed by steady hold.
+   - `snap_zoom`: Fast 16-frame punch-in with instant settle and hold.
+   - `shake_zoom`: Gunshot/impact camera shake decaying over 10 frames into a slow push.
+   - `pan_right` / `pan_left`: Horizontal panning across landscapes or wide documents.
+   - `tilt_up` / `tilt_down`: Vertical tilts across tall portraits or diorama elements.
+   - `tilt_up_down`: Two-way vertical survey.
+   - `pan_zoom`: Diagonal combined pan and scale.
+   - `drift`: Subtle organic floating camera movement.
+
