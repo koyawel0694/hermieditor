@@ -24,6 +24,9 @@ Status words: **Locked by user** (do not change; raise concerns and wait), **Dec
 - D10. **Studio dirs** resolve from `STUDIO_PRO_DIR` / `STUDIO_EDITOR_DIR`, then `../studio.json`, then a sibling `pro/` folder. No user path is hardcoded.
 - D11. **Chapters** (mini-drama) are built from scene descriptions for every slug; the parot-only chapter titles and series title were removed. Text is escaped for FFMETADATA.
 - D12. `--max-workers` is kept for compatibility (validated 1-32) but has no effect under the single encode.
+- D13 (Decided on delegation, 2026-12-05). A transcript in `inbox/<slug>/` (`<slug>.json`, `<clip>.json` or `transcript.json`) now wins over the script sync's generated one in `.tmp/`, because it carries real speech timing while the sync only estimates. This narrows D-plan, which preferred generated files. Change in `ts-engine/cli.ts` (`findTranscript`).
+- D14 (Decided on delegation, 2026-12-05). The script parser also reads pro's unquoted dialogue template, `Lira says in Tagalog, softly: line`. Before this, those shots had no captions. Change in `ts-engine/core/script-parser.ts`. Test: `tests/script_parser_dialogue.test.ts`.
+- D15 (Decided on delegation, 2026-12-05). The mixer runs up to 3 loudness correction passes instead of 1. The limiter in a pass eats gain on peaky mixes, so one pass undershot (-14.8 LUFS seen). Change in `ts-engine/audio/mixer.ts` (`MAX_LOUDNESS_PASSES`).
 
 ## Open
 

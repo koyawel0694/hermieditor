@@ -22,6 +22,7 @@ const __dirname = path.dirname(__filename);
 const REPO_ROOT = path.resolve(__dirname, '..', '..');
 
 const TARGET_INTEGRATED_LUFS = -14;
+const MAX_LOUDNESS_PASSES = 3;
 const LOUDNESS_TOLERANCE_LU = 0.5;
 
 export interface SFXTrack {
@@ -918,9 +919,10 @@ export async function buildMasterAudio(options: AudioBuildOptions): Promise<Audi
     console.log(`[AudioMixer] Executing master mixdown...`);
     await runFfmpeg(ffmpegArgs, { desc: 'master audio mixdown', timeoutMs: DEFAULT_FFMPEG_TIMEOUT_MS });
 
-    // 6. Measure loudness and apply one correction pass if > 0.5 LU away from -14 LUFS
+    // 6. Measure loudness and correct if > 0.5 LU away from -14 LUFS. The limiter in the
+    // correction pass eats some gain on peaky mixes, so allow a few passes to converge.
     let loudness = await measureLoudness(options.outputPath);
-    if (Math.abs(loudness.integratedLufs - TARGET_INTEGRATED_LUFS) > LOUDNESS_TOLERANCE_LU) {
+    for (let pass = 0; pass < MAX_LOUDNESS_PASSES && Math.abs(loudness.integratedLufs - TARGET_INTEGRATED_LUFS) > LOUDNESS_TOLERANCE_LU; pass++) {
       const deltaDb = TARGET_INTEGRATED_LUFS - loudness.integratedLufs;
       const ext = path.extname(options.outputPath) || '.wav';
       const correctedPath = path.join(workTempDir, `master_corrected_${Date.now()}${ext}`);
