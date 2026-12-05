@@ -4,6 +4,7 @@
  */
 
 import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -16,6 +17,12 @@ const testSuites = [
   'tests/test_motion_renderer.ts',
   'tests/test_audio_mixer.ts',
   'tests/test_pipeline_outbox.ts',
+];
+
+const nodeTestSuites = [
+  'tests/mixer_args.test.ts',
+  'tests/pipeline_args.test.ts',
+  'tests/studio_paths.test.ts',
 ];
 
 console.log('============================================================');
@@ -39,6 +46,29 @@ for (const suite of testSuites) {
   } catch (err: any) {
     const dur = ((Date.now() - startTime) / 1000).toFixed(2);
     console.error(`<<< FAILED: ${suite} (${dur}s)\n`);
+    failed++;
+  }
+}
+
+for (const suite of nodeTestSuites) {
+  const fullPath = path.resolve(REPO_ROOT, suite);
+  if (!fs.existsSync(fullPath)) {
+    console.log(`>>> SKIPPED: ${suite} (file does not exist yet)\n`);
+    continue;
+  }
+  console.log(`>>> RUNNING (node:test): ${suite}`);
+  const startTime = Date.now();
+  try {
+    execFileSync('npx', ['tsx', '--test', fullPath], {
+      cwd: REPO_ROOT,
+      stdio: 'inherit',
+      shell: process.platform === 'win32',
+    });
+    const dur = ((Date.now() - startTime) / 1000).toFixed(2);
+    console.log(`<<< PASSED: ${suite} (${dur}s)\n`);
+  } catch (err) {
+    const dur = ((Date.now() - startTime) / 1000).toFixed(2);
+    console.error(`<<< FAILED: ${suite} (${dur}s):`, err instanceof Error ? err.message : String(err));
     failed++;
   }
 }

@@ -1,12 +1,13 @@
 /**
  * HermiEditor Master Script Parser
- * Parses 04_BATCH_FULL_VIDEO_MASTER.txt to extract shot metadata,
- * dialogue, voiceover L-cuts, and duration requirements before editing.
+ * Parses 03_WAVE3_FULL_VIDEO_BATCH.txt (or legacy 04_BATCH_FULL_VIDEO_MASTER.txt fallback)
+ * to extract shot metadata, dialogue, voiceover L-cuts, and duration requirements before editing.
  */
 
 import fs from 'node:fs';
 import path from 'node:path';
 import { probeDuration, hasAudioStream } from '../audio/mixer.js';
+import { promptPackDir } from './studio-paths.js';
 
 export interface ParsedShot {
   shotNumber: number;
@@ -34,19 +35,18 @@ export interface ParsedScript {
 }
 
 /**
- * Searches for ASSET_MANIFEST.json in projectDir or parent prompts directory.
+ * Searches for ASSET_MANIFEST.json in projectDir, then promptPackDir(proDir, slug) when proDir is given.
  */
-export function findAssetManifest(projectDir: string, slug?: string): any | null {
+export function findAssetManifest(
+  projectDir: string,
+  slug?: string,
+  proDir?: string | null
+): any | null {
   const candidates: string[] = [
     path.join(projectDir, 'ASSET_MANIFEST.json'),
   ];
-  if (slug) {
-    candidates.push(
-      path.resolve(projectDir, '..', '..', 'prompts', slug, 'ASSET_MANIFEST.json'),
-      path.resolve(projectDir, '..', '..', 'pro', 'prompts', slug, 'ASSET_MANIFEST.json'),
-      path.resolve('C:/Users/EURIE/Desktop/pro/prompts', slug, 'ASSET_MANIFEST.json'),
-      path.resolve('C:/Users/EURIE/Desktop/pro/prompts', 'the_parlor_fables_episode_01', 'ASSET_MANIFEST.json')
-    );
+  if (proDir && slug) {
+    candidates.push(path.join(promptPackDir(proDir, slug), 'ASSET_MANIFEST.json'));
   }
   for (const cand of candidates) {
     if (fs.existsSync(cand)) {
@@ -61,22 +61,34 @@ export function findAssetManifest(projectDir: string, slug?: string): any | null
 }
 
 /**
- * Searches for 04_BATCH_FULL_VIDEO_MASTER.txt in standard workspace locations.
+ * Searches for the stage-3 script file in projectDir, then promptPackDir(proDir, slug) when proDir is given.
+ * Prefers 03_WAVE3_FULL_VIDEO_BATCH.txt; falls back to 04_BATCH_FULL_VIDEO_MASTER.txt with a warning.
  */
-export function findScriptFile(projectDir: string, slug: string): string | null {
-  const directPath = path.join(projectDir, '04_BATCH_FULL_VIDEO_MASTER.txt');
-  if (fs.existsSync(directPath)) return directPath;
+export function findScriptFile(
+  projectDir: string,
+  slug: string,
+  proDir?: string | null
+): string | null {
+  const searchDirs: string[] = [projectDir];
+  if (proDir && slug) {
+    searchDirs.push(promptPackDir(proDir, slug));
+  }
 
-  // Check parent prompt folder candidates
-  const candidates = [
-    path.resolve(projectDir, '..', '..', 'prompts', slug, '04_BATCH_FULL_VIDEO_MASTER.txt'),
-    path.resolve(projectDir, '..', '..', 'pro', 'prompts', slug, '04_BATCH_FULL_VIDEO_MASTER.txt'),
-    path.resolve('C:/Users/EURIE/Desktop/pro/prompts', slug, '04_BATCH_FULL_VIDEO_MASTER.txt'),
-    path.resolve('C:/Users/EURIE/Desktop/pro/prompts', 'the_parlor_fables_episode_01', '04_BATCH_FULL_VIDEO_MASTER.txt'),
-  ];
+  for (const dir of searchDirs) {
+    const wave3Path = path.join(dir, '03_WAVE3_FULL_VIDEO_BATCH.txt');
+    if (fs.existsSync(wave3Path)) {
+      return wave3Path;
+    }
+  }
 
-  for (const cand of candidates) {
-    if (fs.existsSync(cand)) return cand;
+  for (const dir of searchDirs) {
+    const legacyMasterPath = path.join(dir, '04_BATCH_FULL_VIDEO_MASTER.txt');
+    if (fs.existsSync(legacyMasterPath)) {
+      console.warn(
+        `[TS-PARSER] Fallback to legacy 04_BATCH_FULL_VIDEO_MASTER.txt at ${legacyMasterPath}; prefer 03_WAVE3_FULL_VIDEO_BATCH.txt (CONTRACT v1).`
+      );
+      return legacyMasterPath;
+    }
   }
 
   // Check any *BATCH_FULL_VIDEO_MASTER*.txt in projectDir
@@ -84,7 +96,11 @@ export function findScriptFile(projectDir: string, slug: string): string | null 
     const entries = fs.readdirSync(projectDir);
     for (const e of entries) {
       if (e.includes('BATCH_FULL_VIDEO_MASTER') && e.endsWith('.txt')) {
-        return path.join(projectDir, e);
+        const legacyWildcardPath = path.join(projectDir, e);
+        console.warn(
+          `[TS-PARSER] Fallback to legacy script ${e} at ${legacyWildcardPath}; prefer 03_WAVE3_FULL_VIDEO_BATCH.txt (CONTRACT v1).`
+        );
+        return legacyWildcardPath;
       }
     }
   }
@@ -287,12 +303,13 @@ export function parseMasterVideoScript(scriptContent: string, manifest?: any): P
  */
 export function syncScriptToDirectorPlan(
   projectDir: string,
-  slug: string
+  slug: string,
+  proDir?: string | null
 ): { planPath: string; transcriptPath: string; parsed: ParsedScript } | null {
-  const scriptPath = findScriptFile(projectDir, slug);
+  const scriptPath = findScriptFile(projectDir, slug, proDir);
   if (!scriptPath) return null;
 
-  const manifest = findAssetManifest(projectDir, slug);
+  const manifest = findAssetManifest(projectDir, slug, proDir);
   const scriptContent = fs.readFileSync(scriptPath, 'utf-8');
   const parsed = parseMasterVideoScript(scriptContent, manifest);
 
