@@ -24,6 +24,7 @@ const nodeTestSuites = [
   'tests/pipeline_args.test.ts',
   'tests/studio_paths.test.ts',
   'tests/cli_failure.test.ts',
+  'tests/plan_no_inbox_write.test.ts',
 ];
 
 console.log('============================================================');

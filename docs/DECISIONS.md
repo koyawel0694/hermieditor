@@ -27,6 +27,7 @@ Status words: **Locked by user** (do not change; raise concerns and wait), **Dec
 
 ## Open
 
-- O1. The script sync still rewrites `inbox/<slug>/auto_director_plan.json` on a real render, and the parser takes voice-direction text as the character name (seen on parot: "Young Pip speaks with bright earnest childhood curiosity"). Options: (a) fix the parser's character field (small), (b) write the synced plan to the temp folder instead of the inbox (small, changes behavior other tools may rely on), (c) leave as is. Recommendation: (a) plus (b).
+- O1. The parser takes voice-direction text as the character name (seen on parot: "Young Pip speaks with bright earnest childhood curiosity"). Options: (a) fix the parser's character field (small), (b) leave as is. Recommendation: (a).
+- D-plan (Decided on delegation, 2026-12-05). The script sync now writes `auto_director_plan.json` and the transcript to `.tmp/<slug>-<runId>/plan/`, never into `inbox/<slug>/` (CONTRACT v1.1 section 6). A hand-made plan in the inbox is still read when no generated one exists. Change in `ts-engine/cli.ts` (`renderRun`, `planScenes`). Test: `tests/plan_no_inbox_write.test.ts`.
 - O2. Motion card box size is the renderer default (wide, mostly empty for short titles). Options: auto-size the box to text length (small) or keep. Recommendation: auto-size.
 - O3. Contract changes proposed in the report (beat map location, slug normalization rule, `render_log.json`, `.tmp/`). Needs the user to accept before `CONTRACT.md` is edited.

@@ -312,7 +312,8 @@ export function parseMasterVideoScript(scriptContent: string, manifest?: any): P
 export function syncScriptToDirectorPlan(
   projectDir: string,
   slug: string,
-  proDir?: string | null
+  proDir?: string | null,
+  outDir: string = projectDir
 ): { planPath: string; transcriptPath: string; parsed: ParsedScript } | null {
   const scriptPath = findScriptFile(projectDir, slug, proDir);
   if (!scriptPath) return null;
@@ -446,12 +447,13 @@ export function syncScriptToDirectorPlan(
     })),
   };
 
-  const planPath = path.join(projectDir, 'auto_director_plan.json');
+  fs.mkdirSync(outDir, { recursive: true });
+  const planPath = path.join(outDir, 'auto_director_plan.json');
   fs.writeFileSync(planPath, JSON.stringify(planData, null, 2), 'utf-8');
 
   // Construct transcript.json only if transcript shots were successfully extracted
-  const transcriptPath = path.join(projectDir, 'transcript.json');
-  const slugTranscriptPath = path.join(projectDir, `${slug}.json`);
+  const transcriptPath = path.join(outDir, 'transcript.json');
+  const slugTranscriptPath = path.join(outDir, `${slug}.json`);
   if (transcriptShots.length > 0) {
     const fullText = transcriptShots.map((s) => s.text).join(' ');
     const transcriptData = {
