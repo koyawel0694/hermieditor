@@ -46,6 +46,8 @@ The setup script will:
 
 ### 3. (Optional) Fast Transcription API
 
+A transcript placed in `inbox/<slug>/` as `transcript.json` (or `<slug>.json`) is used for caption timing ahead of the script's estimated timing.
+
 HermiEditor includes local transcription via `faster-whisper`. For ultra-fast cloud transcription:
 1. Copy `.env.example` to `.env`:
    ```bash

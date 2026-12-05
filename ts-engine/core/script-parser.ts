@@ -174,6 +174,14 @@ export function parseMasterVideoScript(scriptContent: string, manifest?: any): P
     const beatMatch = block.match(/(?:STAGE BEAT|STAGE_BEAT|\[STAGE BEAT\]|SCENE BEAT|BEAT):\s*([^\r\n]+)/i);
     if (beatMatch) stageBeat = beatMatch[1].trim();
 
+    // pro's shot template: `Lira says in Tagalog, sharply: line` (no quote marks).
+    const saysMatch = block.match(/^@?([A-Za-z][A-Za-z0-9_]*) says in [A-Za-z]+(?:,[^:\r\n]*)?:\s*(.+?)\s*$/m);
+    if (saysMatch) {
+      hasSpeech = true;
+      speaker = saysMatch[1];
+      dialogue = saysMatch[2].replace(/^["“]|["”]$/g, '').trim();
+    }
+
     const audioMatch = block.match(/AUDIO[^\r\n:]*:([\s\S]*?)(?:NEGATIVE PROMPT:|$)/i);
     if (audioMatch) {
       audioLineRaw = audioMatch[1].trim();
@@ -181,7 +189,7 @@ export function parseMasterVideoScript(scriptContent: string, manifest?: any): P
       const isExplicitZeroDialogue = /zero spoken dialogue|strictly zero dialogue/i.test(audioLineRaw);
       const quoteMatch = audioLineRaw.match(/["“]([^"“”]+)["”]/);
 
-      if (quoteMatch && !isExplicitZeroDialogue) {
+      if (!saysMatch && quoteMatch && !isExplicitZeroDialogue) {
         hasSpeech = true;
         dialogue = quoteMatch[1].trim();
 
