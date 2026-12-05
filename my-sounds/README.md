@@ -178,3 +178,20 @@ ffmpeg -y -i episode.mp4 \
   " \
   -map 0:v -map "[aout]" -c:v copy episode_cliffhanger_master.mp4
 ```
+
+## Niche BGM beds (`my-sounds/bgm/`)
+
+Placeholder background beds for the niche presets, picked by `config/niche_music.json`. They are synthesized from sine waves and noise (no license issue), 90 s long, about -18 LUFS. Not committed; rebuild them with:
+
+```
+python tools/synth_bgm.py <tmp_dir>
+ffmpeg -i <tmp_dir>/bgm_us_thriller_bed.wav -af loudnorm=I=-18:TP=-2:LRA=11 -b:a 160k my-sounds/bgm/bgm_us_thriller_bed.mp3
+```
+
+(repeat for `ph_kababalaghan` and `ph_teleserye`). To use a real track instead, drop it into `my-sounds/` and put a word from its file name first in that niche's `keywords`.
+
+| File | Mood |
+| :--- | :--- |
+| `bgm_us_thriller_bed.mp3` | D minor drone, heartbeat sub pulse, clock tick |
+| `bgm_ph_kababalaghan_bed.mp3` | Dissonant low drone, slow bell tolls, wind |
+| `bgm_ph_teleserye_bed.mp3` | Slow Am-F-C-G ballad pad with soft arpeggio |

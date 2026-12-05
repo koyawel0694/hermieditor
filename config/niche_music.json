@@ -2,6 +2,7 @@
   "us_thriller": {
     "gainDb": -20,
     "keywords": [
+      "bgm_us_thriller_bed",
       "heartbeat_mystery_pulse",
       "suspense-tension-riser",
       "heartbeat-stress",
@@ -11,6 +12,7 @@
   "ph_kababalaghan": {
     "gainDb": -20,
     "keywords": [
+      "bgm_ph_kababalaghan_bed",
       "dramatic_bell_toll",
       "thunder-rumble",
       "heartbeat_mystery_pulse",
@@ -21,6 +23,7 @@
   "ph_teleserye": {
     "gainDb": -20,
     "keywords": [
+      "bgm_ph_teleserye_bed",
       "sad-violin-solo",
       "dramatic-violin-climax",
       "dream-harp-flashback",
