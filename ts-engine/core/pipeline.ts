@@ -1,30 +1,25 @@
 /**
- * HermiEditor: High-Speed Single-Pass Video Rendering Pipeline.
+ * HermiEditor: Single-Encode Timeline Video Rendering Pipeline.
  * Part of HermiEditor TypeScript Engine.
  *
  * Features:
- * - Auto-detects GPU hardware acceleration (QSV / NVENC / AMF / CPU fallback) with 0ms cached lookups.
- * - Multi-core parallel scene rendering with configurable worker pool.
- * - Lossless stream copy scene concatenation.
- * - Single-pass filter graph with split=3[m][mob][hq] outputs.
- * - Normalized Windows drive path escaping (C\:/...) for libass subtitles.
- * - Simultaneous export of:
- *     1. Master:  <slug>-final.mp4
- *     2. Preview: <slug>-under20mb.mp4
- *     3. HQ:      <slug>-hq-48mb.mp4
+ * - Encodes each frame ONCE for the master via a single timeline filtergraph (`encodeTimeline`).
+ * - Lossless video copy muxing with AAC audio and optional chapter metadata (`muxMaster`).
+ * - Optional preview / HQ variant encoding from master (`encodeTiers`).
+ * - Pure outbox path resolution (`resolveOutboxPaths`) + explicit directory creation (`ensureOutboxDirs`).
+ * - CPU decoding + auto-detected hardware encoding (NVENC / QSV / AMF / libx264).
  */
 
-import { execFile } from 'node:child_process';
 import * as fs from 'node:fs';
-import * as os from 'node:os';
 import * as path from 'node:path';
-import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
-import { detectBestEncoder, getEncoderFlags, type EncoderType, type ExportTier } from './hardware.js';
-
-const execFileAsync = promisify(execFile);
+import { DEFAULT_FFMPEG_TIMEOUT_MS, runFfmpeg } from './ffmpeg.js';
+import { detectBestEncoder, getEncoderFlags, type EncoderType } from './hardware.js';
 
 export type ArchetypeProfile = 'mini-drama' | 'faceless-explainer' | 'affiliate';
+
+export const DEFAULT_SCENE_VF =
+  'scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,fps=30';
 
 export interface Scene {
   src: string;
@@ -60,7 +55,12 @@ export function isMacroCutaway(
   archetype?: ArchetypeProfile,
   dialogue?: string | null
 ): boolean {
-  if (hasSpeech || (dialogue != null && dialogue !== '') || archetype === 'faceless-explainer' || archetype === 'affiliate') {
+  if (
+    hasSpeech ||
+    (dialogue != null && dialogue !== '') ||
+    archetype === 'faceless-explainer' ||
+    archetype === 'affiliate'
+  ) {
     return false;
   }
   const base = path.basename(filename).toLowerCase();
@@ -82,34 +82,31 @@ export function isMacroCutaway(
 
 export interface OutboxPaths {
   projectOutbox: string;
-  finalDir: string;
   variantsDir: string;
   sidecarsDir: string;
-  tmpDir: string;
   masterFinal: string;
   previewMob: string;
   hqFinal: string;
-  mobile45mb: string;
   assCaptions: string;
   srtCaptions: string;
   beatMapCsv: string;
+  renderLog: string;
 }
 
 /**
- * Resolves and scaffolds a clean, story-and-episode-aware directory layout for outbox deliverables:
+ * Resolves outbox deliverable paths per docs/CONTRACT.md section 6:
  *   outbox/<slug>/ (or outbox/<slug>/<episode>/ if episode is provided)
- *   ├── final/
- *   │   └── <slug>-final.mp4 (master)
- *   ├── variants/
- *   │   ├── <slug>-final-45mb.mp4
+ *   ├── <slug>-final.mp4 (master)
+ *   ├── variants/ (created only when tiers are requested)
  *   │   ├── <slug>-under20mb.mp4
  *   │   └── <slug>-hq-48mb.mp4
- *   ├── sidecars/
- *   │   ├── <slug>.ass
- *   │   ├── <slug>.srt
- *   │   ├── <slug>_beat_map.csv
- *   │   └── chapters.txt / <slug>_with_chapters.mp4
- *   └── .tmp/ (internal workDir)
+ *   └── sidecars/
+ *       ├── <slug>.ass
+ *       ├── <slug>.srt
+ *       ├── <slug>_beat_map.csv
+ *       └── render_log.json
+ *
+ * Pure path math: creates no directories on disk. Call ensureOutboxDirs() to create them.
  */
 export function resolveOutboxPaths(
   baseOutbox: string,
@@ -117,7 +114,9 @@ export function resolveOutboxPaths(
   episode?: string
 ): OutboxPaths {
   const resolvedBase = path.resolve(baseOutbox);
-  const cleanEpisode = episode?.trim() ? episode.trim().replace(/^[/\\]+|[/\\]+$/g, '') : undefined;
+  const cleanEpisode = episode?.trim()
+    ? episode.trim().replace(/^[/\\]+|[/\\]+$/g, '')
+    : undefined;
 
   let projectOutbox = resolvedBase;
   const normBase = path.normalize(resolvedBase).toLowerCase();
@@ -130,54 +129,99 @@ export function resolveOutboxPaths(
   } else if (normBase.endsWith(path.sep + path.normalize(slug).toLowerCase())) {
     projectOutbox = cleanEpisode ? path.join(resolvedBase, cleanEpisode) : resolvedBase;
   } else {
-    projectOutbox = cleanEpisode ? path.join(resolvedBase, slug, cleanEpisode) : path.join(resolvedBase, slug);
+    projectOutbox = cleanEpisode
+      ? path.join(resolvedBase, slug, cleanEpisode)
+      : path.join(resolvedBase, slug);
   }
 
-  const finalDir = path.join(projectOutbox, 'final');
   const variantsDir = path.join(projectOutbox, 'variants');
   const sidecarsDir = path.join(projectOutbox, 'sidecars');
-  const tmpDir = path.join(projectOutbox, '.tmp');
-
-  fs.mkdirSync(finalDir, { recursive: true });
-  fs.mkdirSync(variantsDir, { recursive: true });
-  fs.mkdirSync(sidecarsDir, { recursive: true });
-  fs.mkdirSync(tmpDir, { recursive: true });
 
   return {
     projectOutbox,
-    finalDir,
     variantsDir,
     sidecarsDir,
-    tmpDir,
-    masterFinal: path.join(finalDir, `${slug}-final.mp4`),
+    masterFinal: path.join(projectOutbox, `${slug}-final.mp4`),
     previewMob: path.join(variantsDir, `${slug}-under20mb.mp4`),
     hqFinal: path.join(variantsDir, `${slug}-hq-48mb.mp4`),
-    mobile45mb: path.join(variantsDir, `${slug}-final-45mb.mp4`),
     assCaptions: path.join(sidecarsDir, `${slug}.ass`),
     srtCaptions: path.join(sidecarsDir, `${slug}.srt`),
     beatMapCsv: path.join(sidecarsDir, `${slug}_beat_map.csv`),
+    renderLog: path.join(sidecarsDir, 'render_log.json'),
   };
+}
+
+/**
+ * Creates the outbox directories needed for a run.
+ * Variants folder is created only when `includeVariants` is true.
+ */
+export function ensureOutboxDirs(paths: OutboxPaths, includeVariants = false): void {
+  fs.mkdirSync(paths.projectOutbox, { recursive: true });
+  fs.mkdirSync(paths.sidecarsDir, { recursive: true });
+  if (includeVariants) {
+    fs.mkdirSync(paths.variantsDir, { recursive: true });
+  }
+}
+
+export interface EncodeTimelineOptions {
+  scenes: Scene[];
+  workDir: string;
+  outPath: string;
+  assFiles?: string[];
+  targetDur?: number;
+  encoderType?: EncoderType;
+  archetype?: ArchetypeProfile;
+  timeoutMs?: number;
+}
+
+export interface EncodeTimelineResult {
+  outPath: string;
+  encoder: string;
+  encoderType: EncoderType;
+  seconds: number;
+}
+
+export interface MuxMasterOptions {
+  videoPath: string;
+  audioPath: string;
+  outPath: string;
+  targetDur?: number;
+  chaptersMeta?: string;
+  timeoutMs?: number;
+}
+
+export interface EncodeTiersOptions {
+  masterPath: string;
+  previewPath: string;
+  hqPath: string;
+  encoderType: EncoderType;
+  timeoutMs?: number;
 }
 
 export interface RenderOptions {
   slug: string;
   scenes: Scene[];
   masterAudio: string;
+  workDir: string;
   assCaptions?: string | null;
+  assFiles?: string[];
   targetDur?: number;
-  outboxDir: string;
+  outboxDir?: string;
   outboxPaths?: OutboxPaths;
   episode?: string;
   maxWorkers?: number;
   encoderType?: EncoderType;
   cleanTemp?: boolean;
   archetype?: ArchetypeProfile;
+  tiers?: boolean;
+  chaptersMeta?: string;
+  timeoutMs?: number;
 }
 
 export interface RenderResult {
   master: string;
-  preview: string;
-  hq: string;
+  preview?: string;
+  hq?: string;
   totalTime: number;
   workDir: string;
   outboxPaths?: OutboxPaths;
@@ -187,266 +231,389 @@ export interface RenderResult {
  * Normalizes a file path for FFmpeg filter arguments on Windows.
  * - Replaces backslashes with forward slashes.
  * - Escapes drive letter colons (e.g. C:/path -> C\:/path).
- * - Escapes single quotes for use inside filter arguments like '...'.
+ * - Escapes single quotes for nested FFmpeg filtergraph + libass option parsing.
  */
 export function formatFFmpegFilterPath(filePath: string): string {
   const resolved = path.resolve(filePath).replace(/\\/g, '/');
   const driveEscaped = resolved.replace(/^([A-Za-z]):/, '$1\\:');
-  return driveEscaped.replace(/'/g, "'\\''");
+  return driveEscaped.replace(/'/g, "'\\\\\\''");
 }
 
 /**
- * Constructs the filtergraph script content for single-pass multi-tier encoding.
+ * Computes per-scene seek offset (`ss`), trimmed duration (`dur`), and video filter (`vf`),
+ * preserving speech protection and macro-cutaway trimming rules.
  */
-export function buildSinglePassFilterScript(assCaptions?: string | null, enableSplit = true): string {
-  const filters: string[] = ['[0:v]format=yuv420p'];
-
-  if (assCaptions && fs.existsSync(assCaptions)) {
-    const escapedAss = formatFFmpegFilterPath(assCaptions);
-    filters.push(`ass='${escapedAss}'`);
+export function resolveSceneTimingAndFilter(
+  sc: Scene,
+  idx: number,
+  defaultArchetype?: ArchetypeProfile
+): { ss: number; dur: number; vf: string } {
+  const hasSpeech = Boolean(sc.hasSpeech || (sc.dialogue != null && sc.dialogue !== ''));
+  const archetype = sc.archetype || defaultArchetype;
+  const isMacro = hasSpeech
+    ? false
+    : archetype === 'faceless-explainer' || archetype === 'affiliate'
+      ? false
+      : (sc.isMacro ?? isMacroCutaway(sc.src, sc.dur, hasSpeech, archetype, sc.dialogue));
+  const ss = hasSpeech
+    ? (sc.ss === 0.5 ? 0.0 : (sc.ss ?? 0.0))
+    : (sc.ss !== undefined ? sc.ss : (isMacro ? 0.5 : 0.0));
+  const dur = hasSpeech ? sc.dur : (isMacro && sc.dur > 1.2 ? 1.0 : sc.dur);
+  let vf = sc.zoom ?? sc.vf ?? DEFAULT_SCENE_VF;
+  if (idx === 0) {
+    vf = `${vf},fade=t=in:st=0:d=0.35`;
   }
-
-  const baseChain = filters.join(',');
-  if (enableSplit) {
-    return `${baseChain},split=3[m][mob][hq]`;
-  }
-  return `${baseChain}[m]`;
+  return { ss, dur, vf };
 }
 
 /**
- * Runs an FFmpeg process asynchronously with error handling and time tracking.
+ * Pure builder for the single-pass timeline FFmpeg filtergraph.
+ * Applies per-scene `vf` + `setpts=PTS-STARTPTS`, concatenates all scenes,
+ * converts to `yuv420p`, and applies each ASS file in order (captions first, then cards).
  */
-async function runFFmpeg(args: string[], desc: string): Promise<number> {
-  const t0 = performance.now();
-  try {
-    await execFileAsync('ffmpeg', args, {
-      maxBuffer: 50 * 1024 * 1024,
-      windowsHide: true,
-    });
-    const dt = (performance.now() - t0) / 1000;
-    return dt;
-  } catch (err: unknown) {
-    const errorMsg = err instanceof Error ? err.message : String(err);
-    throw new Error(`FFmpeg error during ${desc}: ${errorMsg}`);
-  }
-}
-
-/**
- * Lightweight concurrency runner for parallel scene rendering without external libraries.
- */
-async function runWithConcurrency<T, R>(
-  items: T[],
-  limit: number,
-  task: (item: T, index: number) => Promise<R>
-): Promise<R[]> {
-  const results: R[] = new Array(items.length);
-  let nextIdx = 0;
-
-  async function worker(): Promise<void> {
-    while (nextIdx < items.length) {
-      const idx = nextIdx++;
-      results[idx] = await task(items[idx], idx);
-    }
-  }
-
-  const workerCount = Math.max(1, Math.min(limit, items.length));
-  const workers = Array.from({ length: workerCount }, () => worker());
-  await Promise.all(workers);
-  return results;
-}
-
-/**
- * High-speed project rendering pipeline.
- *
- * Renders scenes in parallel, concats losslessly, and executes single-pass composite
- * producing master, mobile preview, and high-quality deliverables in one run.
- */
-export async function renderProjectFast(options: RenderOptions): Promise<RenderResult> {
-  const tStart = performance.now();
-  const { slug, scenes, masterAudio, assCaptions, outboxDir } = options;
-
+export function buildTimelineFilterGraph(
+  scenes: Scene[],
+  assFiles: string[] = [],
+  archetype?: ArchetypeProfile
+): string {
   if (!scenes || scenes.length === 0) {
-    throw new Error('RenderOptions.scenes must contain at least one scene.');
-  }
-  if (!fs.existsSync(masterAudio)) {
-    throw new Error(`Master audio file not found: ${masterAudio}`);
-  }
-  if (assCaptions && !fs.existsSync(assCaptions)) {
-    throw new Error(`ASS captions file not found: ${assCaptions}`);
+    throw new Error('buildTimelineFilterGraph requires at least one scene.');
   }
 
-  const outboxPaths = options.outboxPaths ?? resolveOutboxPaths(outboxDir, slug, options.episode);
-  const workDir = path.join(outboxPaths.tmpDir, `.${slug}_fast_tmp`);
-  await fs.promises.mkdir(workDir, { recursive: true });
-
-  // 1. Detect hardware acceleration
-  const hwInfo = detectBestEncoder();
-  const encoderType = options.encoderType ?? hwInfo.type;
-  console.log(`[ACCEL] Using encoder: ${hwInfo.encoder} (type: ${encoderType})`);
-
-  const sceneFlags = getEncoderFlags('master', encoderType);
-
-  // 2. Parallel Scene Rendering
-  const numWorkers = options.maxWorkers ?? Math.min(os.cpus().length || 4, scenes.length, 8);
-  console.log(`[PARALLEL] Rendering ${scenes.length} scene(s) with concurrency ${numWorkers}...`);
-
-  const renderedScenes = await runWithConcurrency(scenes, numWorkers, async (sc, idx) => {
-    if (!fs.existsSync(sc.src)) {
-      throw new Error(`Scene ${idx + 1} source not found: ${sc.src}`);
-    }
-    const outScene = path.join(workDir, `scene_${idx + 1}.mp4`);
-    const hasSpeech = Boolean(sc.hasSpeech || (sc.dialogue != null && sc.dialogue !== ''));
-    const archetype = sc.archetype || options.archetype;
-    const isMacro = hasSpeech ? false : (archetype === 'faceless-explainer' || archetype === 'affiliate' ? false : (sc.isMacro ?? isMacroCutaway(sc.src, sc.dur, hasSpeech, archetype, sc.dialogue)));
-    const ss = hasSpeech ? (sc.ss === 0.5 ? 0.0 : (sc.ss ?? 0.0)) : (sc.ss !== undefined ? sc.ss : (isMacro ? 0.5 : 0.0));
-    const dur = hasSpeech ? sc.dur : (isMacro && sc.dur > 1.2 ? 1.0 : sc.dur);
-    let vf = sc.zoom ?? sc.vf ?? 'scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,fps=30';
-    if (idx === 0) {
-      vf = `${vf},fade=t=in:st=0:d=0.35`;
-    }
-
-    const cmdArgs = [
-      '-y',
-      '-ss',
-      ss.toString(),
-      '-t',
-      dur.toString(),
-      '-i',
-      path.resolve(sc.src),
-      '-vf',
-      vf,
-      ...sceneFlags,
-      '-an',
-      outScene,
-    ];
-
-    const dt = await runFFmpeg(cmdArgs, `Scene ${idx + 1} render`);
-    console.log(`  -> Scene ${idx + 1}/${scenes.length} rendered in ${dt.toFixed(1)}s`);
-    return outScene;
+  const sceneChains = scenes.map((sc, idx) => {
+    const { vf } = resolveSceneTimingAndFilter(sc, idx, archetype);
+    return `[${idx}:v]${vf},setpts=PTS-STARTPTS[v${idx}]`;
   });
 
-  // 3. Lossless Stream Copy Concatenation
-  const concatTxt = path.join(workDir, 'concat.txt');
-  const concatLines = renderedScenes
-    .map((p) => {
-      const safePath = path.resolve(p).replace(/\\/g, '/').replace(/'/g, "'\\''");
-      return `file '${safePath}'`;
-    })
-    .join('\n');
+  const concatInputs = scenes.map((_, idx) => `[v${idx}]`).join('');
+  const postFilters: string[] = ['format=yuv420p'];
+  for (const assFile of assFiles) {
+    if (assFile) {
+      postFilters.push(`ass='${formatFFmpegFilterPath(assFile)}'`);
+    }
+  }
 
-  await fs.promises.writeFile(concatTxt, concatLines, 'utf-8');
+  const concatChain = `${concatInputs}concat=n=${scenes.length}:v=1:a=0,${postFilters.join(',')}[vout]`;
+  return [...sceneChains, concatChain].join(';\n');
+}
 
-  const baseVideo = path.join(workDir, 'base_video.mp4');
-  console.log(`[CONCAT] Merging scenes with lossless stream copy...`);
-  await runFFmpeg(
-    ['-y', '-f', 'concat', '-safe', '0', '-i', concatTxt, '-c', 'copy', baseVideo],
-    'Lossless scene concatenation'
-  );
+export interface TimelineArgsOptions {
+  scenes: Scene[];
+  filterScriptPath: string;
+  outPath: string;
+  encoderType: EncoderType;
+  targetDur?: number;
+  archetype?: ArchetypeProfile;
+}
 
-  // 4. Single-Pass Composition with Split Multi-Tier Output
-  const filterScript = buildSinglePassFilterScript(assCaptions, true);
-  const targetDur = options.targetDur ?? scenes.reduce((sum, s) => sum + s.dur, 0);
+/**
+ * Pure builder for `encodeTimeline` FFmpeg CLI arguments.
+ * Uses `-/filter_complex <file>` (FFmpeg 9 option-from-file syntax) and CPU decoding.
+ */
+export function buildTimelineArgs(opts: TimelineArgsOptions): string[] {
+  if (!opts.scenes || opts.scenes.length === 0) {
+    throw new Error('buildTimelineArgs requires at least one scene.');
+  }
 
-  const masterFinal = outboxPaths.masterFinal;
-  const under20mb = outboxPaths.previewMob;
-  const hq48mb = outboxPaths.hqFinal;
+  const args: string[] = ['-y'];
+  opts.scenes.forEach((sc, idx) => {
+    const { ss, dur } = resolveSceneTimingAndFilter(sc, idx, opts.archetype);
+    args.push('-ss', ss.toString(), '-t', dur.toString(), '-i', path.resolve(sc.src));
+  });
 
-  console.log(`[SINGLE-PASS] Executing multi-stream composite (master, preview, hq)...`);
+  args.push('-/filter_complex', path.resolve(opts.filterScriptPath), '-map', '[vout]');
+  args.push(...getEncoderFlags('master', opts.encoderType));
+  args.push('-an');
 
-  const singlePassArgs = [
+  if (opts.targetDur !== undefined && Number.isFinite(opts.targetDur) && opts.targetDur > 0) {
+    args.push('-t', opts.targetDur.toString());
+  }
+
+  args.push(path.resolve(opts.outPath));
+  return args;
+}
+
+/**
+ * Pure builder for `muxMaster` FFmpeg CLI arguments.
+ */
+export function buildMuxMasterArgs(opts: Omit<MuxMasterOptions, 'timeoutMs'>): string[] {
+  const args: string[] = [
     '-y',
     '-i',
-    baseVideo,
+    path.resolve(opts.videoPath),
     '-i',
-    path.resolve(masterAudio),
-    '-filter_complex',
-    filterScript,
+    path.resolve(opts.audioPath),
+  ];
 
-    // Stream 1: Master Final
-    '-map',
-    '[m]',
-    '-map',
-    '1:a',
-    ...getEncoderFlags('master', encoderType),
-    '-c:a',
-    'aac',
-    '-b:a',
-    '192k',
-    '-movflags',
-    '+faststart',
-    '-t',
-    targetDur.toString(),
-    masterFinal,
+  if (opts.chaptersMeta) {
+    args.push('-i', path.resolve(opts.chaptersMeta));
+  }
 
-    // Stream 2: Under 20MB Mobile Preview
+  args.push('-map', '0:v:0', '-map', '1:a:0');
+
+  if (opts.chaptersMeta) {
+    args.push('-map_metadata', '2');
+  }
+
+  args.push('-c:v', 'copy', '-c:a', 'aac', '-b:a', '192k', '-movflags', '+faststart');
+
+  if (opts.targetDur !== undefined && Number.isFinite(opts.targetDur) && opts.targetDur > 0) {
+    args.push('-t', opts.targetDur.toString());
+  } else {
+    args.push('-shortest');
+  }
+
+  args.push(path.resolve(opts.outPath));
+  return args;
+}
+
+/**
+ * Pure builder for `encodeTiers` FFmpeg CLI arguments.
+ */
+export function buildEncodeTiersArgs(opts: Omit<EncodeTiersOptions, 'timeoutMs'>): string[] {
+  return [
+    '-y',
+    '-i',
+    path.resolve(opts.masterPath),
     '-map',
-    '[mob]',
+    '0:v:0',
     '-map',
-    '1:a',
-    ...getEncoderFlags('preview', encoderType),
+    '0:a:0?',
+    ...getEncoderFlags('preview', opts.encoderType),
     '-c:a',
     'aac',
     '-b:a',
     '128k',
     '-movflags',
     '+faststart',
-    '-t',
-    targetDur.toString(),
-    under20mb,
-
-    // Stream 3: High Quality Master
+    path.resolve(opts.previewPath),
     '-map',
-    '[hq]',
+    '0:v:0',
     '-map',
-    '1:a',
-    ...getEncoderFlags('hq', encoderType),
+    '0:a:0?',
+    ...getEncoderFlags('hq', opts.encoderType),
     '-c:a',
     'aac',
     '-b:a',
     '192k',
     '-movflags',
     '+faststart',
-    '-t',
-    targetDur.toString(),
-    hq48mb,
+    path.resolve(opts.hqPath),
   ];
+}
 
-  await runFFmpeg(singlePassArgs, 'Single-pass multi-tier composition');
+/**
+ * Encodes all scenes into a video-only master in ONE FFmpeg process.
+ * Each frame is encoded exactly once.
+ */
+export async function encodeTimeline(opts: EncodeTimelineOptions): Promise<EncodeTimelineResult> {
+  if (!opts.scenes || opts.scenes.length === 0) {
+    throw new Error('encodeTimeline requires at least one scene.');
+  }
+
+  for (let i = 0; i < opts.scenes.length; i++) {
+    if (!fs.existsSync(opts.scenes[i].src)) {
+      throw new Error(`Scene ${i + 1} source not found: ${opts.scenes[i].src}`);
+    }
+  }
+
+  const assFiles = (opts.assFiles ?? []).filter((f) => Boolean(f));
+  for (const assFile of assFiles) {
+    if (!fs.existsSync(assFile)) {
+      throw new Error(`ASS file not found: ${assFile}`);
+    }
+  }
+
+  const resolvedWorkDir = path.resolve(opts.workDir);
+  const resolvedOutPath = path.resolve(opts.outPath);
+  await fs.promises.mkdir(resolvedWorkDir, { recursive: true });
+  await fs.promises.mkdir(path.dirname(resolvedOutPath), { recursive: true });
+
+  const best = opts.encoderType ? null : detectBestEncoder();
+  const encoderType = opts.encoderType ?? best!.type;
+  const masterFlags = getEncoderFlags('master', encoderType);
+  const encoder = best?.encoder ?? masterFlags[1] ?? encoderType;
+
+  const filterGraph = buildTimelineFilterGraph(opts.scenes, assFiles, opts.archetype);
+  const filterScriptPath = path.join(resolvedWorkDir, 'timeline_filtergraph.txt');
+  await fs.promises.writeFile(filterScriptPath, filterGraph, 'utf-8');
+
+  const args = buildTimelineArgs({
+    scenes: opts.scenes,
+    filterScriptPath,
+    outPath: resolvedOutPath,
+    encoderType,
+    targetDur: opts.targetDur,
+    archetype: opts.archetype,
+  });
+
+  const res = await runFfmpeg(args, {
+    desc: `encode timeline (${opts.scenes.length} scenes, ${encoder})`,
+    timeoutMs: opts.timeoutMs ?? DEFAULT_FFMPEG_TIMEOUT_MS,
+  });
+
+  return {
+    outPath: resolvedOutPath,
+    encoder,
+    encoderType,
+    seconds: res.seconds,
+  };
+}
+
+/**
+ * Muxes the video-only timeline output with the master audio track (and optional chapters)
+ * using stream copy (`-c:v copy`) so video is never re-encoded.
+ */
+export async function muxMaster(opts: MuxMasterOptions): Promise<string> {
+  if (!fs.existsSync(opts.videoPath)) {
+    throw new Error(`Video input not found: ${opts.videoPath}`);
+  }
+  if (!fs.existsSync(opts.audioPath)) {
+    throw new Error(`Audio input not found: ${opts.audioPath}`);
+  }
+  if (opts.chaptersMeta && !fs.existsSync(opts.chaptersMeta)) {
+    throw new Error(`Chapters metadata file not found: ${opts.chaptersMeta}`);
+  }
+
+  const resolvedOutPath = path.resolve(opts.outPath);
+  await fs.promises.mkdir(path.dirname(resolvedOutPath), { recursive: true });
+
+  const args = buildMuxMasterArgs(opts);
+  await runFfmpeg(args, {
+    desc: 'mux master video and audio',
+    timeoutMs: opts.timeoutMs ?? DEFAULT_FFMPEG_TIMEOUT_MS,
+  });
+
+  return resolvedOutPath;
+}
+
+/**
+ * Encodes optional preview (`under20mb`) and high-quality (`hq-48mb`) variants
+ * from the completed master MP4.
+ */
+export async function encodeTiers(opts: EncodeTiersOptions): Promise<void> {
+  if (!fs.existsSync(opts.masterPath)) {
+    throw new Error(`Master video not found for tier encoding: ${opts.masterPath}`);
+  }
+
+  await fs.promises.mkdir(path.dirname(path.resolve(opts.previewPath)), { recursive: true });
+  await fs.promises.mkdir(path.dirname(path.resolve(opts.hqPath)), { recursive: true });
+
+  const args = buildEncodeTiersArgs(opts);
+  await runFfmpeg(args, {
+    desc: `encode preview and hq tiers (${opts.encoderType})`,
+    timeoutMs: opts.timeoutMs ?? DEFAULT_FFMPEG_TIMEOUT_MS,
+  });
+}
+
+/**
+ * High-speed project rendering wrapper:
+ *   encodeTimeline -> muxMaster -> optional encodeTiers (only when options.tiers === true).
+ */
+export async function renderProjectFast(options: RenderOptions): Promise<RenderResult> {
+  const tStart = performance.now();
+  const { slug, scenes, masterAudio, workDir } = options;
+
+  if (!scenes || scenes.length === 0) {
+    throw new Error('RenderOptions.scenes must contain at least one scene.');
+  }
+  if (!workDir) {
+    throw new Error('RenderOptions.workDir is required.');
+  }
+  if (!fs.existsSync(masterAudio)) {
+    throw new Error(`Master audio file not found: ${masterAudio}`);
+  }
+  if (options.assCaptions && !fs.existsSync(options.assCaptions)) {
+    throw new Error(`ASS captions file not found: ${options.assCaptions}`);
+  }
+  if (!options.outboxPaths && !options.outboxDir) {
+    throw new Error('RenderOptions requires outboxPaths or outboxDir.');
+  }
+
+  const outboxPaths =
+    options.outboxPaths ?? resolveOutboxPaths(options.outboxDir!, slug, options.episode);
+  const includeTiers = options.tiers === true;
+  ensureOutboxDirs(outboxPaths, includeTiers);
+
+  const resolvedWorkDir = path.resolve(workDir);
+  await fs.promises.mkdir(resolvedWorkDir, { recursive: true });
+
+  const assFiles: string[] = [];
+  if (options.assCaptions) assFiles.push(options.assCaptions);
+  if (options.assFiles) {
+    for (const f of options.assFiles) {
+      if (f) assFiles.push(f);
+    }
+  }
+
+  const timelineOut = path.join(resolvedWorkDir, `${slug}-video.mp4`);
+  const timelineRes = await encodeTimeline({
+    scenes,
+    workDir: resolvedWorkDir,
+    outPath: timelineOut,
+    assFiles,
+    targetDur: options.targetDur,
+    encoderType: options.encoderType,
+    archetype: options.archetype,
+    timeoutMs: options.timeoutMs,
+  });
+
+  console.log(
+    `[PIPELINE] Encoded timeline with ${timelineRes.encoder} (${timelineRes.encoderType}) in ${timelineRes.seconds.toFixed(1)}s`
+  );
+
+  await muxMaster({
+    videoPath: timelineRes.outPath,
+    audioPath: masterAudio,
+    outPath: outboxPaths.masterFinal,
+    targetDur: options.targetDur,
+    chaptersMeta: options.chaptersMeta,
+    timeoutMs: options.timeoutMs,
+  });
+
+  if (includeTiers) {
+    await encodeTiers({
+      masterPath: outboxPaths.masterFinal,
+      previewPath: outboxPaths.previewMob,
+      hqPath: outboxPaths.hqFinal,
+      encoderType: timelineRes.encoderType,
+      timeoutMs: options.timeoutMs,
+    });
+  }
 
   if (options.cleanTemp) {
     try {
-      await fs.promises.rm(workDir, { recursive: true, force: true });
-    } catch {
-      // Best-effort cleanup
+      await fs.promises.rm(resolvedWorkDir, { recursive: true, force: true });
+    } catch (err: unknown) {
+      console.warn(
+        `[PIPELINE] Failed to clean temp workDir ${resolvedWorkDir}:`,
+        err instanceof Error ? err.message : String(err)
+      );
     }
   }
 
   const totalTime = (performance.now() - tStart) / 1000;
-  console.log(`\n==========================================`);
-  console.log(` [HIGH-SPEED RENDER COMPLETE] ${totalTime.toFixed(1)}s total`);
-  console.log(` Master:  ${masterFinal}`);
-  console.log(` Preview: ${under20mb}`);
-  console.log(` HQ:      ${hq48mb}`);
-  console.log(`==========================================\n`);
-
   return {
-    master: masterFinal,
-    preview: under20mb,
-    hq: hq48mb,
+    master: outboxPaths.masterFinal,
+    preview: includeTiers ? outboxPaths.previewMob : undefined,
+    hq: includeTiers ? outboxPaths.hqFinal : undefined,
     totalTime,
-    workDir,
+    workDir: resolvedWorkDir,
     outboxPaths,
   };
 }
 
-// Direct CLI execution / dry-run test
+// Direct CLI execution / dry-run check
 if (process.argv[1]) {
   try {
     const currentFilePath = fileURLToPath(import.meta.url);
     if (path.resolve(process.argv[1]) === path.resolve(currentFilePath)) {
-      console.log('HermiEditor TS Fast Render Pipeline module loaded successfully.');
+      console.log('HermiEditor TS Single-Encode Render Pipeline module loaded successfully.');
     }
-  } catch {
-    // Ignore in non-direct contexts
+  } catch (err: unknown) {
+    console.warn(
+      '[PIPELINE] Direct CLI entry check failed:',
+      err instanceof Error ? err.message : String(err)
+    );
   }
 }

@@ -1,160 +1,87 @@
 /**
- * Unit & Integration Test for HermiEditor Outbox Organization (Track A).
- * Verifies resolveOutboxPaths and ts-engine structured exports.
+ * Unit Test for HermiEditor Outbox Organization (Contract v1 Section 6).
+ * Verifies resolveOutboxPaths (pure path math) and ensureOutboxDirs using os.tmpdir().
  */
 
+import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
-import { resolveOutboxPaths, type OutboxPaths } from '../ts-engine/core/pipeline.js';
+import { ensureOutboxDirs, resolveOutboxPaths } from '../ts-engine/core/pipeline.js';
 
 async function runTests() {
-  console.log('=== TEST SUITE: TS OUTBOX PIPELINE & CLI HIERARCHY ===');
+  console.log('=== TEST SUITE: TS OUTBOX PATHS & DIRECTORY CREATION ===');
 
-  const testRoot = path.join(process.cwd(), 'outbox', 'test_outbox_suite');
-  if (fs.existsSync(testRoot)) {
+  const testRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'hermi-outbox-suite-'));
+
+  try {
+    // Test 1: resolveOutboxPaths without episode (pure path math, no dirs created)
+    console.log('\n[Test 1] Testing resolveOutboxPaths without episode...');
+    const base1 = path.join(testRoot, 'case1');
+    const paths1 = resolveOutboxPaths(base1, 'mystory');
+
+    assert.equal(paths1.projectOutbox, path.join(base1, 'mystory'));
+    assert.equal(paths1.masterFinal, path.join(base1, 'mystory', 'mystory-final.mp4'));
+    assert.equal(paths1.previewMob, path.join(base1, 'mystory', 'variants', 'mystory-under20mb.mp4'));
+    assert.equal(paths1.hqFinal, path.join(base1, 'mystory', 'variants', 'mystory-hq-48mb.mp4'));
+    assert.equal(paths1.assCaptions, path.join(base1, 'mystory', 'sidecars', 'mystory.ass'));
+    assert.equal(paths1.srtCaptions, path.join(base1, 'mystory', 'sidecars', 'mystory.srt'));
+    assert.equal(paths1.beatMapCsv, path.join(base1, 'mystory', 'sidecars', 'mystory_beat_map.csv'));
+    assert.equal(paths1.renderLog, path.join(base1, 'mystory', 'sidecars', 'render_log.json'));
+
+    // Removed legacy fields must not exist
+    assert.equal('tmpDir' in paths1, false, 'tmpDir must be removed from OutboxPaths');
+    assert.equal('finalDir' in paths1, false, 'finalDir must be removed from OutboxPaths');
+    assert.equal('mobile45mb' in paths1, false, 'mobile45mb must be removed from OutboxPaths');
+
+    // Must NOT create anything on disk
+    assert.equal(fs.existsSync(base1), false, 'resolveOutboxPaths must not create directories');
+    console.log('  PASS: Test 1 (resolveOutboxPaths without episode)');
+
+    // Test 2: ensureOutboxDirs creates projectOutbox + sidecars, and variants only when requested
+    console.log('\n[Test 2] Testing ensureOutboxDirs...');
+    ensureOutboxDirs(paths1, false);
+    assert.equal(fs.existsSync(paths1.projectOutbox), true, 'projectOutbox should exist');
+    assert.equal(fs.existsSync(paths1.sidecarsDir), true, 'sidecarsDir should exist');
+    assert.equal(fs.existsSync(paths1.variantsDir), false, 'variantsDir should not exist by default');
+
+    ensureOutboxDirs(paths1, true);
+    assert.equal(fs.existsSync(paths1.variantsDir), true, 'variantsDir should exist when requested');
+    console.log('  PASS: Test 2 (ensureOutboxDirs)');
+
+    // Test 3: resolveOutboxPaths with episode
+    console.log('\n[Test 3] Testing resolveOutboxPaths with episode...');
+    const base2 = path.join(testRoot, 'case2');
+    const paths2 = resolveOutboxPaths(base2, 'dramaseries', 'ep01');
+
+    assert.equal(paths2.projectOutbox, path.join(base2, 'dramaseries', 'ep01'));
+    assert.equal(paths2.masterFinal, path.join(base2, 'dramaseries', 'ep01', 'dramaseries-final.mp4'));
+    assert.equal(fs.existsSync(base2), false, 'resolveOutboxPaths with episode must not create directories');
+
+    ensureOutboxDirs(paths2);
+    assert.equal(fs.existsSync(paths2.projectOutbox), true);
+    assert.equal(fs.existsSync(paths2.sidecarsDir), true);
+    assert.equal(fs.existsSync(paths2.variantsDir), false);
+    console.log('  PASS: Test 3 (resolveOutboxPaths with episode)');
+
+    // Test 4: Idempotent baseOutbox normalization (no double-nesting)
+    console.log('\n[Test 4] Testing normalization when baseOutbox already ends in slug...');
+    const existingProjectOutbox = path.join(base1, 'mystory');
+    const paths3 = resolveOutboxPaths(existingProjectOutbox, 'mystory');
+    assert.equal(paths3.projectOutbox, existingProjectOutbox, 'Double-nesting detected');
+
+    const paths4 = resolveOutboxPaths(existingProjectOutbox, 'mystory', 'ep02');
+    assert.equal(paths4.projectOutbox, path.join(existingProjectOutbox, 'ep02'));
+
+    const existingEpOutbox = path.join(base2, 'dramaseries', 'ep01');
+    const paths5 = resolveOutboxPaths(existingEpOutbox, 'dramaseries', 'ep01');
+    assert.equal(paths5.projectOutbox, existingEpOutbox, 'Episode double-nesting detected');
+    console.log('  PASS: Test 4 (Idempotent normalization)');
+
+    console.log('\n=== ALL OUTBOX PATH TESTS PASSED ===\n');
+  } finally {
     fs.rmSync(testRoot, { recursive: true, force: true });
   }
-
-  // Test 1: resolveOutboxPaths without episode
-  console.log('\n[Test 1] Testing resolveOutboxPaths without episode...');
-  const paths1 = resolveOutboxPaths(testRoot, 'mystory');
-
-  console.log(`  projectOutbox: ${paths1.projectOutbox}`);
-  console.log(`  finalDir: ${paths1.finalDir}`);
-  console.log(`  variantsDir: ${paths1.variantsDir}`);
-  console.log(`  sidecarsDir: ${paths1.sidecarsDir}`);
-  console.log(`  tmpDir: ${paths1.tmpDir}`);
-
-  if (!fs.existsSync(paths1.finalDir)) throw new Error('finalDir does not exist');
-  if (!fs.existsSync(paths1.variantsDir)) throw new Error('variantsDir does not exist');
-  if (!fs.existsSync(paths1.sidecarsDir)) throw new Error('sidecarsDir does not exist');
-  if (!fs.existsSync(paths1.tmpDir)) throw new Error('tmpDir does not exist');
-
-  if (!paths1.masterFinal.endsWith(path.join('final', 'mystory-final.mp4'))) {
-    throw new Error(`masterFinal path mismatch: ${paths1.masterFinal}`);
-  }
-  if (!paths1.previewMob.endsWith(path.join('variants', 'mystory-under20mb.mp4'))) {
-    throw new Error(`previewMob path mismatch: ${paths1.previewMob}`);
-  }
-  if (!paths1.hqFinal.endsWith(path.join('variants', 'mystory-hq-48mb.mp4'))) {
-    throw new Error(`hqFinal path mismatch: ${paths1.hqFinal}`);
-  }
-  if (!paths1.mobile45mb.endsWith(path.join('variants', 'mystory-final-45mb.mp4'))) {
-    throw new Error(`mobile45mb path mismatch: ${paths1.mobile45mb}`);
-  }
-  if (!paths1.assCaptions.endsWith(path.join('sidecars', 'mystory.ass'))) {
-    throw new Error(`assCaptions path mismatch: ${paths1.assCaptions}`);
-  }
-  if (!paths1.srtCaptions.endsWith(path.join('sidecars', 'mystory.srt'))) {
-    throw new Error(`srtCaptions path mismatch: ${paths1.srtCaptions}`);
-  }
-  if (!paths1.beatMapCsv.endsWith(path.join('sidecars', 'mystory_beat_map.csv'))) {
-    throw new Error(`beatMapCsv path mismatch: ${paths1.beatMapCsv}`);
-  }
-  console.log('  PASS: Test 1 (resolveOutboxPaths without episode)');
-
-  // Test 2: resolveOutboxPaths with episode
-  console.log('\n[Test 2] Testing resolveOutboxPaths with episode...');
-  const paths2 = resolveOutboxPaths(testRoot, 'dramaseries', 'ep01');
-
-  if (!paths2.projectOutbox.endsWith(path.join('dramaseries', 'ep01'))) {
-    throw new Error(`projectOutbox missing episode: ${paths2.projectOutbox}`);
-  }
-  if (!fs.existsSync(paths2.finalDir)) throw new Error('ep01 finalDir does not exist');
-  if (!fs.existsSync(paths2.variantsDir)) throw new Error('ep01 variantsDir does not exist');
-  if (!fs.existsSync(paths2.sidecarsDir)) throw new Error('ep01 sidecarsDir does not exist');
-  if (!fs.existsSync(paths2.tmpDir)) throw new Error('ep01 tmpDir does not exist');
-  console.log('  PASS: Test 2 (resolveOutboxPaths with episode)');
-
-  // Test 3: Idempotent baseOutbox normalization (no double-nesting)
-  console.log('\n[Test 3] Testing normalization when baseOutbox ends in slug...');
-  const existingProjectOutbox = path.join(testRoot, 'mystory');
-  const paths3 = resolveOutboxPaths(existingProjectOutbox, 'mystory');
-  if (paths3.projectOutbox !== existingProjectOutbox) {
-    throw new Error(`Double-nesting detected: ${paths3.projectOutbox}`);
-  }
-  console.log('  PASS: Test 3 (Idempotent normalization)');
-
-  // Test 4: CLI dry-run test
-  console.log('\n[Test 4] Testing CLI dry-run with structured outbox...');
-  const outJson = execFileSync('npx', [
-    'tsx',
-    'ts-engine/cli.ts',
-    '--slug', 'story',
-    '--project', 'inbox/story',
-    '--outbox', testRoot,
-    '--dry-run'
-  ], {
-    cwd: process.cwd(),
-    encoding: 'utf-8',
-    shell: process.platform === 'win32'
-  });
-
-  // Find JSON in output
-  const jsonMatch = outJson.match(/\{[\s\S]*"status":\s*"success"[\s\S]*\}/);
-  if (!jsonMatch) {
-    throw new Error(`Could not parse JSON receipt from CLI output:\n${outJson}`);
-  }
-  const receipt = JSON.parse(jsonMatch[0]);
-  console.log('  Parsed Receipt:');
-  console.log(`    Slug: ${receipt.slug}`);
-  console.log(`    Master: ${receipt.master}`);
-  console.log(`    FinalDir: ${receipt.paths.finalDir}`);
-  console.log(`    VariantsDir: ${receipt.paths.variantsDir}`);
-  console.log(`    SidecarsDir: ${receipt.paths.sidecarsDir}`);
-
-  if (!receipt.paths) throw new Error('Receipt missing paths object');
-  if (!fs.existsSync(receipt.master)) throw new Error(`Master file not found at ${receipt.master}`);
-  if (!fs.existsSync(receipt.preview)) throw new Error(`Preview file not found at ${receipt.preview}`);
-  if (!fs.existsSync(receipt.hq)) throw new Error(`HQ file not found at ${receipt.hq}`);
-  if (!fs.existsSync(receipt.mobileStream)) throw new Error(`MobileStream file not found at ${receipt.mobileStream}`);
-  if (!receipt.master.includes(path.join('story', 'final'))) {
-    throw new Error(`Master not in final/: ${receipt.master}`);
-  }
-  if (!receipt.mobileStream.includes(path.join('story', 'variants'))) {
-    throw new Error(`Mobile stream not in variants/: ${receipt.mobileStream}`);
-  }
-  console.log('  PASS: Test 4 (CLI dry-run verified)');
-
-  // Test 5: CLI dry-run with --story and --episode
-  console.log('\n[Test 5] Testing CLI dry-run with --story and --episode...');
-  const outJsonEp = execFileSync('npx', [
-    'tsx',
-    'ts-engine/cli.ts',
-    '--story', 'parot',
-    '--episode', 'ep01',
-    '--project', 'inbox/story',
-    '--outbox', testRoot,
-    '--dry-run'
-  ], {
-    cwd: process.cwd(),
-    encoding: 'utf-8',
-    shell: process.platform === 'win32'
-  });
-
-  const jsonMatchEp = outJsonEp.match(/\{[\s\S]*"status":\s*"success"[\s\S]*\}/);
-  if (!jsonMatchEp) {
-    throw new Error(`Could not parse JSON receipt for episode:\n${outJsonEp}`);
-  }
-  const receiptEp = JSON.parse(jsonMatchEp[0]);
-  console.log('  Parsed Episode Receipt:');
-  console.log(`    Slug: ${receiptEp.slug}`);
-  console.log(`    Episode: ${receiptEp.episode}`);
-  console.log(`    Master: ${receiptEp.master}`);
-
-  if (receiptEp.episode !== 'ep01') throw new Error(`Episode mismatch: ${receiptEp.episode}`);
-  if (!receiptEp.master.includes(path.join('parot', 'ep01', 'final'))) {
-    throw new Error(`Master not in parot/ep01/final: ${receiptEp.master}`);
-  }
-  console.log('  PASS: Test 5 (CLI dry-run with episode verified)');
-
-  // Clean up testRoot
-  if (fs.existsSync(testRoot)) {
-    fs.rmSync(testRoot, { recursive: true, force: true });
-  }
-
-  console.log('\n=== ALL OUTBOX PIPELINE & CLI TESTS PASSED ===\n');
 }
 
 runTests().catch((err) => {

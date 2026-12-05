@@ -61,6 +61,95 @@ export const CODEC_TO_TYPE: Record<string, EncoderType> = {
 };
 
 let cachedBestEncoder: BestEncoderInfo | null = null;
+let encoderProbeLog: string[] = [];
+
+const ENCODER_PROBE_TIMEOUT_MS = 8000;
+const ENCODER_PROBE_INPUT = 'color=c=black:s=256x256:d=0.1';
+
+/**
+ * Returns the probe log from the most recent detectBestEncoder() run,
+ * explaining why each candidate was accepted or rejected.
+ */
+export function getEncoderProbeLog(): string[] {
+  return [...encoderProbeLog];
+}
+
+function summarizeProbeStderr(stderr: string | undefined): string {
+  if (!stderr) return '';
+  const collapsed = stderr.replace(/\s+/g, ' ').trim();
+  return collapsed.length > 300 ? collapsed.slice(0, 300) + '...' : collapsed;
+}
+
+function probeEncoderOnce(encoder: string): { ok: boolean; reason: string } {
+  try {
+    const res = spawnSync(
+      'ffmpeg',
+      [
+        '-y',
+        '-hide_banner',
+        '-loglevel',
+        'error',
+        '-f',
+        'lavfi',
+        '-i',
+        ENCODER_PROBE_INPUT,
+        '-c:v',
+        encoder,
+        '-f',
+        'null',
+        '-',
+      ],
+      {
+        encoding: 'utf-8',
+        timeout: ENCODER_PROBE_TIMEOUT_MS,
+        windowsHide: true,
+      }
+    );
+
+    if (res.error) {
+      const code = (res.error as NodeJS.ErrnoException).code;
+      const reason =
+        code === 'ETIMEDOUT'
+          ? `timed out after ${ENCODER_PROBE_TIMEOUT_MS} ms`
+          : `spawn error: ${res.error.message}`;
+      const detail = summarizeProbeStderr(res.stderr);
+      return { ok: false, reason: detail ? `${reason} (${detail})` : reason };
+    }
+
+    if (res.status === 0) {
+      return { ok: true, reason: 'ok' };
+    }
+
+    const detail = summarizeProbeStderr(res.stderr);
+    return {
+      ok: false,
+      reason: `exit code ${res.status}${detail ? `: ${detail}` : ''}`,
+    };
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return { ok: false, reason: `exception: ${msg}` };
+  }
+}
+
+function verifyEncoderWithRetry(encoder: string): { ok: boolean; logEntry: string } {
+  const first = probeEncoderOnce(encoder);
+  if (first.ok) {
+    return { ok: true, logEntry: `${encoder}: accepted (functional on attempt 1)` };
+  }
+
+  const second = probeEncoderOnce(encoder);
+  if (second.ok) {
+    return {
+      ok: true,
+      logEntry: `${encoder}: accepted on retry (attempt 1 failed: ${first.reason})`,
+    };
+  }
+
+  return {
+    ok: false,
+    logEntry: `${encoder}: rejected (attempt 1: ${first.reason}; retry: ${second.reason})`,
+  };
+}
 
 /**
  * Probes FFmpeg for available encoders and hardware acceleration methods.
@@ -76,7 +165,9 @@ export function probeFFmpegCapabilities(): FpmpegCapabilities {
       windowsHide: true,
     });
 
-    if (encRes.status === 0 && encRes.stdout) {
+    if (encRes.error) {
+      console.warn(`[hardware] ffmpeg -encoders error: ${encRes.error.message}`);
+    } else if (encRes.status === 0 && encRes.stdout) {
       const lines = encRes.stdout.split(/\r?\n/);
       for (const line of lines) {
         const trimmed = line.trim();
@@ -85,8 +176,11 @@ export function probeFFmpegCapabilities(): FpmpegCapabilities {
           encoders.push(match[1]);
         }
       }
+    } else if (encRes.status !== 0) {
+      console.warn(`[hardware] ffmpeg -encoders exited with code ${encRes.status}`);
     }
-  } catch {
+  } catch (err: unknown) {
+    console.warn(`[hardware] Failed to probe ffmpeg encoders: ${err instanceof Error ? err.message : String(err)}`);
     encoders.push('libx264');
   }
 
@@ -97,7 +191,9 @@ export function probeFFmpegCapabilities(): FpmpegCapabilities {
       windowsHide: true,
     });
 
-    if (hwRes.status === 0 && hwRes.stdout) {
+    if (hwRes.error) {
+      console.warn(`[hardware] ffmpeg -hwaccels error: ${hwRes.error.message}`);
+    } else if (hwRes.status === 0 && hwRes.stdout) {
       const lines = hwRes.stdout.split(/\r?\n/);
       let readingMethods = false;
       for (const rawLine of lines) {
@@ -110,9 +206,11 @@ export function probeFFmpegCapabilities(): FpmpegCapabilities {
           hwaccels.push(line.toLowerCase());
         }
       }
+    } else if (hwRes.status !== 0) {
+      console.warn(`[hardware] ffmpeg -hwaccels exited with code ${hwRes.status}`);
     }
-  } catch {
-    // hwaccels stays empty
+  } catch (err: unknown) {
+    console.warn(`[hardware] Failed to probe ffmpeg hwaccels: ${err instanceof Error ? err.message : String(err)}`);
   }
 
   if (encoders.length === 0) {
@@ -123,38 +221,11 @@ export function probeFFmpegCapabilities(): FpmpegCapabilities {
 }
 
 /**
- * Verifies if a specific encoder can initialize and encode a 1-frame dummy stream.
- * Protects against hardware encoders compiled in FFmpeg without runtime GPU drivers.
+ * Verifies if a specific encoder can initialize and encode a short dummy stream.
+ * Uses an 8000ms timeout and retries once on failure/timeout to handle QSV cold starts.
  */
 export function isEncoderFunctional(encoder: string): boolean {
-  try {
-    const res = spawnSync(
-      'ffmpeg',
-      [
-        '-y',
-        '-hide_banner',
-        '-loglevel',
-        'error',
-        '-f',
-        'lavfi',
-        '-i',
-        'color=c=black:s=64x64:d=0.04',
-        '-c:v',
-        encoder,
-        '-f',
-        'null',
-        '-',
-      ],
-      {
-        encoding: 'utf-8',
-        timeout: 3000,
-        windowsHide: true,
-      }
-    );
-    return res.status === 0;
-  } catch {
-    return false;
-  }
+  return verifyEncoderWithRetry(encoder).ok;
 }
 
 /**
@@ -164,12 +235,14 @@ export function isEncoderFunctional(encoder: string): boolean {
  * 3. AMD AMF (h264_amf)
  * 4. CPU fallback (libx264)
  *
- * Caches the result in memory for 0ms subsequent calls.
+ * Caches the result in memory for 0ms subsequent calls and records probe reasons.
  */
 export function detectBestEncoder(forceRefresh = false, verifyFunctional = true): BestEncoderInfo {
   if (cachedBestEncoder !== null && !forceRefresh) {
     return cachedBestEncoder;
   }
+
+  encoderProbeLog = [];
 
   const caps = probeFFmpegCapabilities();
   const availableEncoders = new Set(caps.encoders);
@@ -196,11 +269,22 @@ export function detectBestEncoder(forceRefresh = false, verifyFunctional = true)
   let selected: BestEncoderInfo | null = null;
 
   for (const cand of candidates) {
-    if (availableEncoders.has(cand.encoder)) {
-      if (!verifyFunctional || isEncoderFunctional(cand.encoder)) {
-        selected = cand;
-        break;
-      }
+    if (!availableEncoders.has(cand.encoder)) {
+      encoderProbeLog.push(`${cand.encoder}: rejected (not listed in ffmpeg -encoders)`);
+      continue;
+    }
+
+    if (!verifyFunctional) {
+      encoderProbeLog.push(`${cand.encoder}: accepted (functional verification skipped)`);
+      selected = cand;
+      break;
+    }
+
+    const probe = verifyEncoderWithRetry(cand.encoder);
+    encoderProbeLog.push(probe.logEntry);
+    if (probe.ok) {
+      selected = cand;
+      break;
     }
   }
 
@@ -210,6 +294,7 @@ export function detectBestEncoder(forceRefresh = false, verifyFunctional = true)
       encoder: 'libx264',
       hwaccel: null,
     };
+    encoderProbeLog.push('libx264: selected as CPU fallback');
   }
 
   cachedBestEncoder = selected;
@@ -263,7 +348,7 @@ if (process.argv[1]) {
       };
       console.log(JSON.stringify(output, null, 2));
     }
-  } catch {
-    // Ignore in non-direct CLI contexts
+  } catch (err: unknown) {
+    console.warn(`[hardware] Direct CLI check failed: ${err instanceof Error ? err.message : String(err)}`);
   }
 }
