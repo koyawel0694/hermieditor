@@ -450,6 +450,207 @@ export function findProjectBgm(inboxDir: string): string | null {
   return null;
 }
 
+export const JL_OVERLAP_SEC = 0.2;
+
+export interface SceneAudioWindow {
+  index: number;
+  src: string;
+  hasAudio: boolean;
+  extractStart: number;
+  extractDur: number;
+  timelineStart: number;
+  fadeInSec: number;
+  fadeOutSec: number;
+  jLeadSec: number;
+  lTrailSec: number;
+}
+
+/**
+ * Computes J/L cut audio extraction windows so a speaking scene's audio starts 0.2 s before
+ * its picture cut (and speech trailing into a reaction shot fades out over 0.2 s), keeping
+ * lip-sync exact and preserving total timeline duration.
+ */
+export function computeSceneAudioWindows(
+  scenes: Array<{ src: string; ss?: number; dur?: number; hasSpeech?: boolean; dialogue?: string | null }>,
+  rawDurations: number[],
+  hasAudioFlags: boolean[],
+  overlapSec = JL_OVERLAP_SEC
+): { windows: SceneAudioWindow[]; totalDuration: number } {
+  const n = scenes.length;
+  const durs = scenes.map((sc, i) => sc.dur ?? rawDurations[i]);
+  const videoStarts: number[] = [];
+  let cursor = 0;
+  for (let i = 0; i < n; i++) {
+    videoStarts.push(cursor);
+    cursor += durs[i];
+  }
+  const totalDuration = Number(cursor.toFixed(3));
+
+  const isSpeaking = scenes.map((sc) => Boolean(sc.hasSpeech || (sc.dialogue != null && sc.dialogue !== '')));
+  const jLead: number[] = new Array(n).fill(0);
+  const lTrail: number[] = new Array(n).fill(0);
+
+  for (let i = 0; i < n - 1; i++) {
+    if (isSpeaking[i + 1] && hasAudioFlags[i + 1]) {
+      const nextSs = scenes[i + 1].ss ?? 0;
+      const lead = Math.min(overlapSec, Math.max(0, nextSs), durs[i] * 0.5);
+      if (lead > 0.02) {
+        jLead[i + 1] = Number(lead.toFixed(3));
+        continue;
+      }
+    }
+    if (isSpeaking[i] && !isSpeaking[i + 1] && hasAudioFlags[i]) {
+      const ss = scenes[i].ss ?? 0;
+      const availTail = Math.max(0, rawDurations[i] - (ss + durs[i]));
+      const trail = Math.min(overlapSec, availTail, durs[i + 1] * 0.5);
+      if (trail > 0.02) {
+        lTrail[i] = Number(trail.toFixed(3));
+      }
+    }
+  }
+
+  const windows: SceneAudioWindow[] = scenes.map((sc, i) => {
+    const ss = sc.ss ?? 0;
+    const j = jLead[i];
+    const l = lTrail[i];
+    const extractStart = Number(Math.max(0, ss - j).toFixed(3));
+    const extractDur = Number((j + durs[i] + l).toFixed(3));
+    const timelineStart = Number(Math.max(0, videoStarts[i] - j).toFixed(3));
+    const fadeInSec = j > 0 ? j : (i > 0 && lTrail[i - 1] > 0 ? lTrail[i - 1] : 0);
+    const fadeOutSec = i < n - 1 && jLead[i + 1] > 0 ? jLead[i + 1] : l;
+    return {
+      index: i,
+      src: sc.src,
+      hasAudio: hasAudioFlags[i],
+      extractStart,
+      extractDur,
+      timelineStart,
+      fadeInSec: Number(fadeInSec.toFixed(3)),
+      fadeOutSec: Number(fadeOutSec.toFixed(3)),
+      jLeadSec: j,
+      lTrailSec: l,
+    };
+  });
+
+  return { windows, totalDuration };
+}
+
+/**
+ * Pure builder for J/L cut multi-scene audio mixdown filtergraph (`amix ... normalize=0`).
+ */
+export function buildJlMixFiltergraph(windows: SceneAudioWindow[]): string {
+  const chains: string[] = [];
+  const tags: string[] = [];
+
+  for (let i = 0; i < windows.length; i++) {
+    const w = windows[i];
+    const filters: string[] = [];
+    if (w.fadeInSec > 0.01) {
+      filters.push(`afade=t=in:st=0:d=${w.fadeInSec.toFixed(3)}`);
+    }
+    if (w.fadeOutSec > 0.01 && w.extractDur > w.fadeOutSec) {
+      const fadeOutStart = Math.max(0, w.extractDur - w.fadeOutSec);
+      filters.push(`afade=t=out:st=${fadeOutStart.toFixed(3)}:d=${w.fadeOutSec.toFixed(3)}`);
+    }
+    const delayMs = Math.round(Math.max(0, w.timelineStart) * 1000);
+    if (delayMs > 0) {
+      filters.push(`adelay=${delayMs}|${delayMs}`);
+    }
+    const tag = `s${i}`;
+    tags.push(`[${tag}]`);
+    const chain = filters.length > 0 ? filters.join(',') : 'anull';
+    chains.push(`[${i}:a]${chain}[${tag}]`);
+  }
+
+  chains.push(
+    `${tags.join('')}amix=inputs=${windows.length}:duration=longest:dropout_transition=0:normalize=0[out]`
+  );
+  return chains.join(';');
+}
+
+export interface NicheMusicRule {
+  gainDb?: number;
+  keywords: string[];
+}
+
+export type NicheMusicConfig = Record<string, NicheMusicRule>;
+
+/**
+ * Normalizes a niche string (e.g. "PH Teleserye", "us-thriller") to snake_case key.
+ */
+export function normalizeNicheName(raw?: string | null): string | null {
+  if (!raw || typeof raw !== 'string') return null;
+  const norm = raw.trim().toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '');
+  return norm || null;
+}
+
+/**
+ * Loads `config/niche_music.json` when present.
+ */
+export function loadNicheMusicConfig(repoRoot: string = REPO_ROOT): NicheMusicConfig {
+  const configPath = path.join(repoRoot, 'config', 'niche_music.json');
+  if (!fs.existsSync(configPath)) return {};
+  try {
+    const raw = JSON.parse(fs.readFileSync(configPath, 'utf-8'));
+    return raw && typeof raw === 'object' ? (raw as NicheMusicConfig) : {};
+  } catch (err) {
+    console.warn(`[AudioMixer] Warning reading ${configPath}: ${(err as Error).message}`);
+    return {};
+  }
+}
+
+function collectSoundFiles(soundsDir: string): string[] {
+  if (!fs.existsSync(soundsDir)) return [];
+  const results: string[] = [];
+  const entries = fs.readdirSync(soundsDir, { withFileTypes: true });
+  for (const ent of entries) {
+    const full = path.join(soundsDir, ent.name);
+    if (ent.isDirectory()) {
+      results.push(...collectSoundFiles(full));
+    } else if (ent.isFile() && /\.(mp3|wav|m4a|aac|flac)$/i.test(ent.name)) {
+      results.push(full);
+    }
+  }
+  return results.sort();
+}
+
+/**
+ * Picks BGM by mood/keywords from `my-sounds/` using `config/niche_music.json`.
+ * Returns `null` if niche is unknown or no local file matches (never downloads music).
+ */
+export function findNicheBgm(
+  niche: string | null | undefined,
+  repoRoot: string = REPO_ROOT
+): BGMTrack | null {
+  const key = normalizeNicheName(niche);
+  if (!key) return null;
+
+  const config = loadNicheMusicConfig(repoRoot);
+  const rule = config[key];
+  if (!rule || !Array.isArray(rule.keywords) || rule.keywords.length === 0) {
+    return null;
+  }
+
+  const soundsDir = path.join(repoRoot, 'my-sounds');
+  const soundFiles = collectSoundFiles(soundsDir);
+  if (soundFiles.length === 0) return null;
+
+  for (const kw of rule.keywords) {
+    const needle = kw.trim().toLowerCase();
+    if (!needle) continue;
+    const match = soundFiles.find((f) => path.basename(f).toLowerCase().includes(needle))
+      ?? soundFiles.find((f) => f.toLowerCase().includes(needle));
+    if (match) {
+      return {
+        path: match,
+        startTime: 0,
+        gainDb: typeof rule.gainDb === 'number' ? rule.gainDb : -20,
+      };
+    }
+  }
+  return null;
+}
+
 /**
  * Selects curated stock background music based on Archetype Profile.
  */
@@ -539,6 +740,7 @@ export async function locateOrExtractVoiceover(
         src: string;
         ss?: number;
         dur?: number;
+        trimmed?: boolean;
         isMacro?: boolean;
         hasSpeech?: boolean;
         dialogue?: string | null;
@@ -551,6 +753,19 @@ export async function locateOrExtractVoiceover(
           const hasSpeech = Boolean(sc.hasSpeech || sc.dialogue);
           const arch = sc.archetype || archetype;
           const clipPath = path.isAbsolute(sc.src) ? sc.src : path.resolve(process.cwd(), sc.src);
+          if (sc.trimmed) {
+            return {
+              src: clipPath,
+              ss: sc.ss,
+              dur: sc.dur,
+              trimmed: true,
+              isMacro: Boolean(sc.isMacro),
+              hasSpeech,
+              dialogue: sc.dialogue,
+              character: sc.character,
+              archetype: arch,
+            };
+          }
           const isSilentDramaCutaway = !hasSpeech && sc.dialogue == null && (arch === 'mini-drama' || !arch);
           const isMacro = isSilentDramaCutaway && (sc.isMacro ?? isMacroCutaway(clipPath, sc.dur, hasSpeech, arch));
           const dur = isMacro ? 1.0 : (sc.dur ?? probeDuration(clipPath));
@@ -558,6 +773,7 @@ export async function locateOrExtractVoiceover(
             src: clipPath,
             ss: sc.ss,
             dur,
+            trimmed: false,
             isMacro,
             hasSpeech,
             dialogue: sc.dialogue,
@@ -625,6 +841,82 @@ export async function locateOrExtractVoiceover(
       let succeeded = false;
 
       try {
+        const useJlTrimMode = scenesToProcess.some((sc) => sc.trimmed);
+        if (useJlTrimMode) {
+          const rawDurs = scenesToProcess.map((sc) => probeDuration(sc.src));
+          const hasAudioFlags = scenesToProcess.map((sc) => hasAudioStream(sc.src));
+          const { windows, totalDuration } = computeSceneAudioWindows(scenesToProcess, rawDurs, hasAudioFlags);
+          const hasAnyOverlap = windows.some((w) => w.jLeadSec > 0 || w.lTrailSec > 0);
+
+          for (let i = 0; i < windows.length; i++) {
+            const w = windows[i];
+            const clipAudioWav = path.join(workDir, `scene_${String(i).padStart(3, '0')}.wav`);
+            intermediateFiles.push(clipAudioWav);
+
+            if (w.hasAudio) {
+              await runFfmpeg([
+                '-y',
+                '-ss', String(w.extractStart),
+                '-t', String(w.extractDur),
+                '-i', w.src.replace(/\\/g, '/'),
+                '-vn',
+                '-acodec', 'pcm_s16le',
+                '-ar', String(sampleRate),
+                '-ac', '2',
+                clipAudioWav.replace(/\\/g, '/')
+              ], { desc: `extract trimmed audio from scene ${i + 1} (${w.src})`, timeoutMs: DEFAULT_FFMPEG_TIMEOUT_MS });
+            } else {
+              await runFfmpeg([
+                '-y',
+                '-f', 'lavfi',
+                '-i', `anoisesrc=d=${w.extractDur}:c=pink:r=${sampleRate}:a=0.012`,
+                '-af', 'lowpass=f=2500,volume=-24dB',
+                '-acodec', 'pcm_s16le',
+                clipAudioWav.replace(/\\/g, '/')
+              ], { desc: `generate ambient bed for scene ${i + 1}`, timeoutMs: DEFAULT_FFMPEG_TIMEOUT_MS });
+            }
+            extractedAudioTracks.push(clipAudioWav);
+          }
+
+          if (windows.length > 1 && hasAnyOverlap) {
+            const jlFilter = buildJlMixFiltergraph(windows);
+            const jlCount = windows.filter((w) => w.jLeadSec > 0).length;
+            const lCount = windows.filter((w) => w.lTrailSec > 0).length;
+            console.log(`[AudioMixer] Applying 0.2s J/L cut crossfades (${jlCount} J-cut, ${lCount} L-cut)...`);
+
+            const args: string[] = ['-y'];
+            for (const wav of extractedAudioTracks) {
+              args.push('-i', wav.replace(/\\/g, '/'));
+            }
+            args.push(
+              '-filter_complex', jlFilter,
+              '-map', '[out]',
+              '-acodec', 'pcm_s16le',
+              '-ar', String(sampleRate),
+              '-ac', '2',
+              '-t', String(totalDuration),
+              concatenatedWav.replace(/\\/g, '/')
+            );
+            await runFfmpeg(args, { desc: 'mix J/L cut scene audios', timeoutMs: DEFAULT_FFMPEG_TIMEOUT_MS });
+          } else {
+            const concatListPath = path.join(workDir, 'concat_list.txt');
+            intermediateFiles.push(concatListPath);
+            fs.writeFileSync(concatListPath, buildConcatList(extractedAudioTracks), 'utf-8');
+            await runFfmpeg([
+              '-y',
+              '-f', 'concat',
+              '-safe', '0',
+              '-i', concatListPath.replace(/\\/g, '/'),
+              '-c', 'copy',
+              concatenatedWav.replace(/\\/g, '/')
+            ], { desc: 'concatenate extracted trimmed clip audios', timeoutMs: DEFAULT_FFMPEG_TIMEOUT_MS });
+          }
+
+          cleanupFiles.push(concatenatedWav);
+          succeeded = true;
+          return { voWavPath: concatenatedWav, extractedFromClips: true, cleanupFiles };
+        }
+
         for (let i = 0; i < scenesToProcess.length; i++) {
           const sc = scenesToProcess[i];
           const clip = sc.src;

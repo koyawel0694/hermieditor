@@ -26,6 +26,7 @@ const nodeTestSuites = [
   'tests/cli_failure.test.ts',
   'tests/plan_no_inbox_write.test.ts',
   'tests/script_parser_dialogue.test.ts',
+  'tests/pacing_trim.test.ts',
 ];
 
 console.log('============================================================');

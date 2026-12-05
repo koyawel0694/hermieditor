@@ -21,10 +21,12 @@ export interface TranscriptShot {
   shot?: number;
   character?: string;
   text: string;
+  dialogue?: string;
   start: number;
   end: number;
   inShotStart?: number;
   inShotEnd?: number;
+  words?: TranscriptWord[];
 }
 
 export interface TranscriptSegment {
@@ -321,8 +323,9 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     let dialogueItems: { text: string; start: number; end: number; character?: string }[] = [];
 
     if (transcript.shots && transcript.shots.length > 0) {
+      const nonEmptyShots = transcript.shots.filter(s => (s.text || s.dialogue || '').trim().length > 0);
       if (options?.scenes && options.scenes.length > 0) {
-        // Dynamic subtitle recalculation when macro clips are trimmed (Update D)
+        // Dynamic subtitle recalculation when scenes are trimmed (B2 / macro cuts)
         let currentOffset = 0;
         const sceneStarts: number[] = [];
         for (const sc of options.scenes) {
@@ -330,34 +333,45 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
           currentOffset += sc.dur;
         }
 
-        dialogueItems = transcript.shots.map(s => {
+        dialogueItems = nonEmptyShots.map(s => {
           let startSec = s.start;
           let endSec = s.end;
 
-          if (s.shot !== undefined && s.shot > 0 && s.shot <= sceneStarts.length) {
-            const sceneIdx = s.shot - 1;
+          const matchedIdx = s.shot !== undefined
+            ? options.scenes!.findIndex(sc => sc.shot !== undefined && sc.shot === s.shot)
+            : -1;
+          const sceneIdx = matchedIdx >= 0
+            ? matchedIdx
+            : (s.shot !== undefined && s.shot > 0 && s.shot <= sceneStarts.length ? s.shot - 1 : -1);
+
+          if (sceneIdx >= 0) {
+            const sc = options.scenes![sceneIdx];
             const sceneStart = sceneStarts[sceneIdx];
-            const inShotStart = s.inShotStart !== undefined
+            const sceneSs = sc.ss ?? 0;
+            const rawInStart = s.inShotStart !== undefined
               ? s.inShotStart
               : (s.shot === 1 ? s.start : 1.5);
-            const duration = s.inShotEnd !== undefined
-              ? (s.inShotEnd - inShotStart)
-              : Math.max(0.5, s.end - s.start);
+            const rawInEnd = s.inShotEnd !== undefined
+              ? s.inShotEnd
+              : rawInStart + Math.max(0.5, s.end - s.start);
+
+            const inShotStart = Math.max(0, rawInStart - sceneSs);
+            const inShotEnd = Math.min(sc.dur, Math.max(inShotStart + 0.1, rawInEnd - sceneSs));
 
             startSec = Number((sceneStart + inShotStart).toFixed(3));
-            endSec = Number((startSec + duration).toFixed(3));
+            endSec = Number((sceneStart + inShotEnd).toFixed(3));
           }
 
           return {
-            text: s.text.trim(),
+            text: (s.text || s.dialogue || '').trim(),
             start: startSec,
             end: endSec,
             character: s.character
           };
         });
       } else {
-        dialogueItems = transcript.shots.map(s => ({
-          text: s.text.trim(),
+        dialogueItems = nonEmptyShots.map(s => ({
+          text: (s.text || s.dialogue || '').trim(),
           start: s.start,
           end: s.end,
           character: s.character
@@ -411,7 +425,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
       return generateSubtitles(transcriptPath, assPath, srtPath, { ...options, style: 'static' });
     }
 
-    // Dynamic word timestamp recalculation when macro scenes are trimmed
+    // Dynamic word timestamp recalculation when scenes are trimmed
     if (options?.scenes && options.scenes.length > 0 && transcript.shots && transcript.shots.length > 0) {
       let currentOffset = 0;
       const sceneStarts: number[] = [];
@@ -420,21 +434,55 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         currentOffset += sc.dur;
       }
 
-      words = words.map(w => {
-        const origShot = transcript.shots!.find(s => w.start >= s.start - 0.2 && w.end <= s.end + 0.5);
-        if (origShot && origShot.shot !== undefined && origShot.shot > 0 && origShot.shot <= sceneStarts.length) {
-          const sceneIdx = origShot.shot - 1;
-          const origSceneStart = origShot.start - (origShot.inShotStart ?? (origShot.shot === 1 ? origShot.start : 1.5));
-          const newSceneStart = sceneStarts[sceneIdx];
-          const shift = newSceneStart - origSceneStart;
-          return {
-            text: w.text,
-            start: Math.max(0, Number((w.start + shift).toFixed(3))),
-            end: Math.max(0, Number((w.end + shift).toFixed(3)))
-          };
+      const shotsWithWords = transcript.shots.filter(s => Array.isArray(s.words) && s.words.length > 0);
+      if (shotsWithWords.length > 0) {
+        const syncedWords: TranscriptWord[] = [];
+        for (const s of shotsWithWords) {
+          const matchedIdx = s.shot !== undefined
+            ? options.scenes.findIndex(sc => sc.shot !== undefined && sc.shot === s.shot)
+            : -1;
+          const sceneIdx = matchedIdx >= 0
+            ? matchedIdx
+            : (s.shot !== undefined && s.shot > 0 && s.shot <= sceneStarts.length ? s.shot - 1 : -1);
+          if (sceneIdx < 0) continue;
+          const sc = options.scenes[sceneIdx];
+          const sceneStart = sceneStarts[sceneIdx];
+          const sceneSs = sc.ss ?? 0;
+          for (const w of s.words!) {
+            const localStart = Math.max(0, Math.min(sc.dur, w.start - sceneSs));
+            const localEnd = Math.max(localStart, Math.min(sc.dur, w.end - sceneSs));
+            syncedWords.push({
+              text: w.text,
+              start: Number((sceneStart + localStart).toFixed(3)),
+              end: Number((sceneStart + localEnd).toFixed(3)),
+            });
+          }
         }
-        return w;
-      });
+        if (syncedWords.length > 0) {
+          words = syncedWords;
+        }
+      } else {
+        words = words.map(w => {
+          const origShot = transcript.shots!.find(s => w.start >= s.start - 0.2 && w.end <= s.end + 0.5);
+          if (origShot && origShot.shot !== undefined) {
+            const matchedIdx = options.scenes!.findIndex(sc => sc.shot !== undefined && sc.shot === origShot.shot);
+            const sceneIdx = matchedIdx >= 0
+              ? matchedIdx
+              : (origShot.shot > 0 && origShot.shot <= sceneStarts.length ? origShot.shot - 1 : -1);
+            if (sceneIdx >= 0) {
+              const sc = options.scenes![sceneIdx];
+              const sceneSs = sc.ss ?? 0;
+              const origSceneStart = origShot.start - (origShot.inShotStart ?? (origShot.shot === 1 ? origShot.start : 1.5));
+              const newSceneStart = sceneStarts[sceneIdx];
+              const shift = newSceneStart - origSceneStart - sceneSs;
+              const start = Math.max(newSceneStart, Math.min(newSceneStart + sc.dur, Number((w.start + shift).toFixed(3))));
+              const end = Math.max(start, Math.min(newSceneStart + sc.dur, Number((w.end + shift).toFixed(3))));
+              return { text: w.text, start, end };
+            }
+          }
+          return w;
+        });
+      }
     }
 
     const chunkLength = options?.wordsPerChunk ?? (isAffiliate ? 2 : 4);
