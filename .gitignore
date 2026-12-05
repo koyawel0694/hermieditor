@@ -84,3 +84,6 @@ docs/adr/
 
 # per-run render temp folders
 .tmp/
+
+# Synthesized niche BGM beds (regenerate with tools/synth_bgm.py)
+my-sounds/bgm/
